@@ -1,0 +1,31 @@
+# dxo2_services_check.conf
+#
+# Copy this file to "dxo2_services_check.conf" (same directory as the
+# script) and adjust the values below for your environment. This file is
+# sourced by dxo2_services_check.sh as plain shell - keep it to simple
+# VAR="value" assignments.
+#
+# This file is intentionally excluded from git (see .gitignore) so that
+# any environment-specific values you put here never end up in version
+# control history.
+#
+# Every value here can also be overridden per-run with a CLI flag; see
+# ./dxo2_services_check.sh --help
+
+# Namespace DX O2 (DXI) is deployed in. If left empty here and not passed
+# via -n/--namespace, the script prompts for it interactively (when run in
+# a terminal) with this same default, or falls back to it silently in
+# non-interactive contexts (e.g. cron).
+NAMESPACE="dxi"
+
+# Number of log lines (read-only "kubectl logs --tail=N") to fetch for
+# every pod classified CRIT. 0 disables log fetching entirely (default).
+LOGS_TAIL=0
+
+# Maximum number of recent namespace Warning events to display.
+EVENTS_LIMIT=20
+
+# A pod currently Running and Ready with at least this many restarts is
+# downgraded from OK to WARN - it's stable right now, but has a history
+# worth a look.
+RESTART_WARN_COUNT=5

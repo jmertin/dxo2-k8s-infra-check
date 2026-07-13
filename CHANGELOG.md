@@ -34,3 +34,24 @@ purpose (no Unicode box-drawing) so it can't be misaligned by locale/font;
 included in the console/`summary.txt` output with colour, and in
 `summary.md` as a colour-stripped fenced code block. Refactored
 `colourize_pct()` to share a new `colour_for()` helper with the map.
+
+2026-07-13 @ 17:10 - Added `dxo2_services_check.sh`: a new, self-contained,
+read-only companion script that checks whether the DX O2 (DXI) application
+services already deployed in a namespace (default `dxi`, prompted for
+interactively if omitted and not overridden) are actually healthy -
+pod status/restarts/waiting-reasons, Deployment/StatefulSet/DaemonSet
+rollout status, PVC status, and recent Warning events, with optional
+read-only log fetch (`--logs-tail`) for unhealthy pods only. Consulted
+Broadcom's "Cluster Management > Services" docs page, which documents a
+UI-only health view (NASS, Metadata, TAS, States, Card, Tracestore,
+CloudGW, ACC, Tenants, ...) with no published kubectl labels/selectors;
+since that naming can't be verified and no real DX O2 cluster was
+available to test against, health classification is based on universal
+Kubernetes signals instead, with pod-to-"component" grouping via a
+generic (not DX-O2-specific) naming heuristic clearly called out as such
+in the report. Validated end-to-end against hand-built synthetic
+`kubectl` mocks covering healthy/warning/critical pods, rollout states,
+PVCs, warning events, an empty namespace, and a missing namespace - not
+yet run against a real DX O2 deployment. Added supporting
+`dxo2_services_check.conf.example`; updated `README.md`, `QUICKSTART.md`,
+and `.gitignore`.

@@ -1,5 +1,7 @@
 # Environment-specific overrides - never commit real config
 dxo2_infra_eval.conf
+dxo2_services_check.conf
 
 # Generated reports (point-in-time data, not source)
 dxo2_infra_eval_reports/
+dxo2_services_check_reports/

@@ -1,0 +1,652 @@
+#!/usr/bin/env bash
+#
+# Name:         dxo2_services_check.sh
+#
+# Description:  Point-in-time, READ-ONLY health check of the DX Operational
+#               Observability (DX O2 / "DXI") application services running
+#               inside a Kubernetes namespace (default: dxi). Companion to
+#               dxo2_infra_eval.sh: that script asks "does the hardware have
+#               headroom", this one asks "are the DX O2 services that are
+#               already deployed actually healthy right now".
+#
+# Usage:        ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> [options]
+#               ./dxo2_services_check.sh --help
+#
+# Safety:       READ-ONLY by design, safe against a live production cluster:
+#                 - Only `kubectl get`/`kubectl logs` are ever issued - no
+#                   create/delete/patch/exec/cordon/drain, nothing that
+#                   changes cluster state.
+#                 - `kubectl logs` is only used when explicitly requested
+#                   via --logs-tail, and only against pods already flagged
+#                   unhealthy - still read-only, just opt-in.
+#
+# Context:      DX O2's own "Cluster Management > Services" UI page shows a
+#               curated list of internal services (e.g. NASS, Metadata,
+#               TAS, States, Card, Tracestore, CloudGW, ACC, Tenants) with
+#               "Running OK / Warning / Failure" status, but Broadcom's own
+#               documentation for that page does not publish the underlying
+#               Kubernetes labels/selectors used to identify them (see the
+#               References below - it's a UI-first page, not a kubectl
+#               reference). Rather than guess at naming that can't be
+#               verified, this script classifies health using universal,
+#               always-reliable Kubernetes signals instead: pod phase,
+#               ready-container ratios, restart counts, waiting-state
+#               reasons (CrashLoopBackOff, ImagePullBackOff, ...), workload
+#               rollout status, and PVC/Warning-event state. Pods are
+#               grouped into "components" using a generic Deployment/
+#               StatefulSet pod-name heuristic (see pod_component_name())
+#               - NOT DX O2-specific knowledge - so treat that grouping as
+#               a best-effort visual aid, not a guarantee it lines up with
+#               the internal service names shown in the DX O2 UI. Always
+#               cross-check anything concerning against that UI page or
+#               `kubectl describe pod` before acting.
+#
+# Requires:     bash 4.3+ (namerefs), kubectl (configured against the
+#               target cluster). Nothing else - no ssh, no jq.
+#
+# References:
+#   - DX O2 Cluster Management > Services: https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1/installation-and-upgrade/Administrating/cluster-management/services.html
+#   - DX O2 on-prem 26.1: https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1.html
+#
+# Exit codes:   0 success, 1 usage/prerequisite error, 2 cluster/namespace unreachable
+#
+set -euo pipefail
+IFS=$'\n\t'
+
+# ---------------------------------------------------------------------------
+# Constants & defaults (overridable by config file, then by CLI options)
+# ---------------------------------------------------------------------------
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
+readonly RUN_TS="$(date +%Y%m%d_%H%M%S)"
+readonly DEFAULT_NAMESPACE="dxi"
+
+NAMESPACE=""
+KUBECONFIG_ARG=""
+OUTPUT_BASE_DIR="${SCRIPT_DIR}/dxo2_services_check_reports"
+CONFIG_FILE="${SCRIPT_DIR}/dxo2_services_check.conf"
+LOGS_TAIL=0
+EVENTS_LIMIT=20
+RESTART_WARN_COUNT=5
+
+# Known DX O2 on-prem Helm chart/component names, for informational
+# cross-reference only (observed during an actual installation - see
+# README.md). This script does NOT require pods to match these names and
+# never fails a check based on this list; it is printed as reference
+# context so an admin can eyeball whether the grouping below looks sane.
+readonly KNOWN_DXI_COMPONENTS="acc apm axa bpa la oi otel dp-datastores dp-jarvis dp-dxiservices axa-common apm-common oi-shared dx-base"
+
+# ---------------------------------------------------------------------------
+# Logging helpers (same conventions as dxo2_infra_eval.sh, duplicated on
+# purpose so this script stays a single self-contained file)
+# ---------------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_RED=$'\033[0;31m'; C_YEL=$'\033[0;33m'; C_GRN=$'\033[0;32m'; C_BLU=$'\033[0;34m'; C_RST=$'\033[0m'
+else
+  C_RED=""; C_YEL=""; C_GRN=""; C_BLU=""; C_RST=""
+fi
+
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+join_sp() { local IFS=' '; printf '%s' "$*"; }
+
+log_info() {
+  printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$*"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[INFO] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+log_ok() {
+  printf '%s[ OK ]%s %s - %s\n' "$C_GRN" "$C_RST" "$(ts)" "$*"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ OK ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+log_warn() {
+  printf '%s[WARN]%s %s - %s\n' "$C_YEL" "$C_RST" "$(ts)" "$*" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[WARN] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+log_err() {
+  printf '%s[ERR ]%s %s - %s\n' "$C_RED" "$C_RST" "$(ts)" "$*" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ERR ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+print_usage() {
+  cat <<EOF
+Usage: ${SCRIPT_NAME} <api-server-or-bastion-fqdn-or-ip> [options]
+
+Required:
+  <api-server-or-bastion-fqdn-or-ip>
+        Entry point of the DX O2 cluster (API endpoint, VIP, or bastion).
+        No IP address is hard-coded anywhere in this script. Used only to
+        sanity-check that your kubeconfig points at this cluster.
+
+Options:
+  -n, --namespace <ns>     Namespace DX O2 is deployed in (default: ${DEFAULT_NAMESPACE}).
+                            If omitted and this is running in a terminal, you
+                            will be prompted with that default.
+  -k, --kubeconfig <path>  kubeconfig file to use (default: \$KUBECONFIG or ~/.kube/config)
+  -o, --output-dir <path>  Directory to write reports to (default: ${OUTPUT_BASE_DIR})
+  -c, --config <path>      Config file to source (default: ${CONFIG_FILE})
+  -l, --logs-tail <N>      Fetch the last N log lines (read-only) for every
+                            unhealthy (CRIT) pod found - disabled by default (0)
+  -h, --help                Show this help and exit
+
+Safety: READ-ONLY. Only 'kubectl get' and, if --logs-tail is used, read-only
+'kubectl logs' are ever issued. Nothing is created, deleted, patched, or
+exec'd into.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Prerequisite checks - kubectl only. This script never installs anything.
+# ---------------------------------------------------------------------------
+check_prerequisites() {
+  if ! command -v kubectl >/dev/null 2>&1; then
+    log_err "Required command 'kubectl' was not found on this host."
+    log_err "  -> Ask the administrator of this host to install it (see https://kubernetes.io/docs/tasks/tools/)."
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+if [[ $# -lt 1 ]]; then
+  print_usage
+  exit 1
+fi
+
+for ((i = 1; i <= $#; i++)); do
+  arg="${!i}"
+  if [[ "$arg" == "-c" || "$arg" == "--config" ]]; then
+    next=$((i + 1))
+    if [[ $next -le $# ]]; then
+      CONFIG_FILE="${!next}"
+    fi
+  fi
+done
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+  log_info "Loaded configuration overrides from ${CONFIG_FILE}"
+else
+  log_info "No config file found at ${CONFIG_FILE} - using built-in defaults (see --help)."
+fi
+
+ENTRY_HOST=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) print_usage; exit 0 ;;
+    -n|--namespace) NAMESPACE="${2:-}"; shift 2 ;;
+    -k|--kubeconfig) KUBECONFIG_ARG="${2:-}"; shift 2 ;;
+    -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
+    -l|--logs-tail) LOGS_TAIL="${2:-0}"; shift 2 ;;
+    -c|--config) shift 2 ;; # already handled above
+    -*)
+      log_err "Unknown option: $1"
+      print_usage
+      exit 1
+      ;;
+    *)
+      if [[ -z "$ENTRY_HOST" ]]; then
+        ENTRY_HOST="$1"
+        shift
+      else
+        log_err "Unexpected extra argument: $1"
+        print_usage
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+if [[ -z "$ENTRY_HOST" ]]; then
+  log_err "Missing required argument: <api-server-or-bastion-fqdn-or-ip>"
+  print_usage
+  exit 1
+fi
+
+if [[ -z "$NAMESPACE" ]]; then
+  if [[ -t 0 && -t 1 ]]; then
+    read -r -p "Namespace DX O2 is deployed in [${DEFAULT_NAMESPACE}]: " NAMESPACE || true
+  fi
+  NAMESPACE="${NAMESPACE:-$DEFAULT_NAMESPACE}"
+fi
+
+# ---------------------------------------------------------------------------
+# Report / output locations
+# ---------------------------------------------------------------------------
+REPORT_DIR="${OUTPUT_BASE_DIR}/${RUN_TS}"
+mkdir -p "$REPORT_DIR"
+LOG_FILE="${REPORT_DIR}/run.log"
+SUMMARY_FILE="${REPORT_DIR}/summary.txt"
+MD_FILE="${REPORT_DIR}/summary.md"
+PODS_CSV="${REPORT_DIR}/pods.csv"
+: >"$LOG_FILE"
+: >"$SUMMARY_FILE"
+: >"$MD_FILE"
+printf 'pod,component,ready,total,status,restarts,verdict,reason\n' >"$PODS_CSV"
+
+report() {
+  printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
+}
+md() {
+  printf '%s\n' "$*" >>"$MD_FILE"
+}
+strip_ansi() {
+  sed -E 's/\x1b\[[0-9;]*m//g'
+}
+csv_to_md_table() {
+  awk -F',' '
+    NR==1 {
+      printf "|"; for (i=1;i<=NF;i++) printf " %s |", $i; print "";
+      printf "|"; for (i=1;i<=NF;i++) printf " --- |"; print "";
+      next
+    }
+    { printf "|"; for (i=1;i<=NF;i++) printf " %s |", $i; print "" }
+  ' "$1"
+}
+
+# ---------------------------------------------------------------------------
+# kubectl wrapper
+# ---------------------------------------------------------------------------
+kube() {
+  if [[ -n "$KUBECONFIG_ARG" ]]; then
+    kubectl --kubeconfig "$KUBECONFIG_ARG" "$@"
+  else
+    kubectl "$@"
+  fi
+}
+
+verify_cluster_reachable() {
+  log_info "Verifying kubectl connectivity to the cluster..."
+  if ! kube get nodes >/dev/null 2>&1; then
+    log_err "Unable to reach the Kubernetes API using the current kubeconfig."
+    log_err "  -> Check network connectivity to ${ENTRY_HOST} and that kubectl/--kubeconfig points at the right cluster."
+    exit 2
+  fi
+  log_ok "Kubernetes API is reachable."
+
+  if command -v getent >/dev/null 2>&1; then
+    local api_server ip1 ip2
+    api_server="$(kube config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
+    api_server="${api_server#https://}"; api_server="${api_server#http://}"; api_server="${api_server%%:*}"
+    if [[ -n "$api_server" ]]; then
+      ip1="$(getent hosts "$api_server" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+      ip2="$(getent hosts "$ENTRY_HOST" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+      if [[ -n "$ip1" && -n "$ip2" && "$ip1" != "$ip2" ]]; then
+        log_warn "kubeconfig API server (${api_server} -> ${ip1}) resolves differently than the supplied entry point (${ENTRY_HOST} -> ${ip2})."
+        log_warn "  -> Continuing anyway, but double-check you targeted the intended cluster."
+      fi
+    fi
+  fi
+}
+
+verify_namespace() {
+  log_info "Checking namespace '${NAMESPACE}' exists..."
+  if ! kube get namespace "$NAMESPACE" >/dev/null 2>&1; then
+    log_err "Namespace '${NAMESPACE}' was not found on this cluster."
+    log_err "  -> Available namespaces: $(kube get ns -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' ',')"
+    exit 2
+  fi
+  log_ok "Namespace '${NAMESPACE}' found."
+}
+
+# ---------------------------------------------------------------------------
+# Best-effort "which component does this pod belong to" heuristic.
+#
+# This is a GENERIC Kubernetes naming heuristic (strip the ReplicaSet/pod
+# template hash suffix that Deployments add, or the ordinal suffix that
+# StatefulSets/DaemonSets add) - it has no DX O2-specific knowledge and is
+# only meant to make the report easier to scan. See the header comment.
+# ---------------------------------------------------------------------------
+pod_component_name() {
+  local name="$1"
+  if [[ "$name" =~ ^(.+)-[a-z0-9]{6,10}-[a-z0-9]{5}$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$name" =~ ^(.+)-[0-9]+$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '%s' "$name"
+  fi
+}
+
+# classify_pod <ready> <total> <status> <restarts> - echoes "VERDICT|reason"
+classify_pod() {
+  local ready="$1" total="$2" status="$3" restarts="$4"
+
+  if [[ "$status" =~ ^(CrashLoopBackOff|Error|ImagePullBackOff|ErrImagePull|InvalidImageName|CreateContainerConfigError|OOMKilled|Failed|RunContainerError)$ ]]; then
+    printf 'CRIT|status=%s' "$status"
+    return
+  fi
+  if [[ "$status" == "Running" && "$ready" -lt "$total" ]]; then
+    printf 'WARN|only %s/%s containers ready' "$ready" "$total"
+    return
+  fi
+  if [[ "$status" =~ ^(Pending|ContainerCreating|Terminating|Unknown|PodInitializing)$ || "$status" == Init:* ]]; then
+    printf 'WARN|status=%s' "$status"
+    return
+  fi
+  if [[ "$status" == "Running" && "$restarts" =~ ^[0-9]+$ && "$restarts" -ge "$RESTART_WARN_COUNT" ]]; then
+    printf 'WARN|%s restarts so far (currently running)' "$restarts"
+    return
+  fi
+  if [[ "$status" =~ ^(Running|Completed|Succeeded)$ ]]; then
+    printf 'OK|'
+    return
+  fi
+  # Anything not explicitly recognised is surfaced rather than silently
+  # assumed healthy.
+  printf 'WARN|unrecognised status=%s' "$status"
+}
+
+# ---------------------------------------------------------------------------
+# Collectors
+# ---------------------------------------------------------------------------
+declare -A COMP_OK=()
+declare -A COMP_WARN=()
+declare -A COMP_CRIT=()
+declare -a COMPONENTS=()
+declare -a UNHEALTHY_PODS=()   # "name|component|ready|total|status|restarts|verdict|reason"
+TOTAL_PODS=0
+
+register_component() {
+  local comp="$1"
+  if [[ -z "${COMP_OK[$comp]:-}${COMP_WARN[$comp]:-}${COMP_CRIT[$comp]:-}" ]]; then
+    COMPONENTS+=("$comp")
+    COMP_OK[$comp]=0; COMP_WARN[$comp]=0; COMP_CRIT[$comp]=0
+  fi
+}
+
+collect_pods() {
+  log_info "Collecting pod status in namespace '${NAMESPACE}'..."
+  local name readytotal status restarts _age ready total comp verdict reason
+
+  while IFS=' ' read -r name readytotal status restarts _age; do
+    [[ -z "$name" ]] && continue
+    TOTAL_PODS=$((TOTAL_PODS + 1))
+    ready="${readytotal%/*}"
+    total="${readytotal#*/}"
+    comp="$(pod_component_name "$name")"
+    register_component "$comp"
+
+    IFS='|' read -r verdict reason <<<"$(classify_pod "$ready" "$total" "$status" "$restarts")"
+
+    case "$verdict" in
+      OK)   COMP_OK[$comp]=$(( COMP_OK[$comp] + 1 )) ;;
+      WARN) COMP_WARN[$comp]=$(( COMP_WARN[$comp] + 1 )); UNHEALTHY_PODS+=("${name}|${comp}|${ready}|${total}|${status}|${restarts}|${verdict}|${reason}") ;;
+      CRIT) COMP_CRIT[$comp]=$(( COMP_CRIT[$comp] + 1 )); UNHEALTHY_PODS+=("${name}|${comp}|${ready}|${total}|${status}|${restarts}|${verdict}|${reason}") ;;
+    esac
+
+    printf '%s,%s,%s,%s,%s,%s,%s,%s\n' "$name" "$comp" "$ready" "$total" "$status" "$restarts" "$verdict" "$reason" >>"$PODS_CSV"
+  done < <(kube get pods -n "$NAMESPACE" --no-headers 2>/dev/null | awk '{print $1, $2, $3, $4, $5}')
+
+  if [[ "$TOTAL_PODS" -eq 0 ]]; then
+    log_warn "No pods found in namespace '${NAMESPACE}'. Either DX O2 isn't deployed there, or it hasn't finished scheduling yet."
+  else
+    log_ok "Collected ${TOTAL_PODS} pod(s) across ${#COMPONENTS[@]} component group(s)."
+  fi
+}
+
+WORKLOADS_TABLE=""
+collect_workloads() {
+  log_info "Collecting Deployment/StatefulSet/DaemonSet rollout status..."
+  local kind name readyc desiredc line rows=""
+
+  for kind in deployment statefulset daemonset; do
+    while IFS=' ' read -r name col2 col3 col4 _rest; do
+      [[ -z "$name" ]] && continue
+      case "$kind" in
+        deployment)
+          readyc="${col2%/*}"; desiredc="${col2#*/}"
+          ;;
+        statefulset)
+          readyc="${col2%/*}"; desiredc="${col2#*/}"
+          ;;
+        daemonset)
+          # DESIRED CURRENT READY UP-TO-DATE AVAILABLE ...
+          desiredc="$col2"; readyc="$col4"
+          ;;
+      esac
+      local verdict
+      if [[ "$readyc" == "$desiredc" && "$desiredc" != "0" ]]; then
+        verdict="OK"
+      elif [[ "$readyc" == "0" && "$desiredc" != "0" ]]; then
+        verdict="CRIT"
+      else
+        verdict="WARN"
+      fi
+      rows+="${kind},${name},${readyc}/${desiredc},${verdict}"$'\n'
+    done < <(kube get "$kind" -n "$NAMESPACE" --no-headers 2>/dev/null | awk '{print $1, $2, $3, $4, $5}')
+  done
+
+  WORKLOADS_TABLE="$rows"
+  local n
+  n="$(printf '%s' "$rows" | grep -c . || true)"
+  log_ok "Collected ${n} workload(s) (Deployments/StatefulSets/DaemonSets)."
+}
+
+PVC_TABLE=""
+collect_pvcs() {
+  log_info "Collecting PersistentVolumeClaim status..."
+  local rows=""
+  while IFS=' ' read -r name status _rest; do
+    [[ -z "$name" ]] && continue
+    local verdict
+    case "$status" in
+      Bound) verdict="OK" ;;
+      Pending) verdict="WARN" ;;
+      *) verdict="CRIT" ;;
+    esac
+    rows+="${name},${status},${verdict}"$'\n'
+  done < <(kube get pvc -n "$NAMESPACE" --no-headers 2>/dev/null | awk '{print $1, $2}')
+  PVC_TABLE="$rows"
+  local n
+  n="$(printf '%s' "$rows" | grep -c . || true)"
+  log_ok "Collected ${n} PersistentVolumeClaim(s)."
+}
+
+EVENTS_TEXT=""
+collect_events() {
+  log_info "Collecting recent Warning events..."
+  EVENTS_TEXT="$(kube get events -n "$NAMESPACE" --field-selector type=Warning \
+    -o custom-columns='LASTSEEN:.lastTimestamp,REASON:.reason,KIND:.involvedObject.kind,NAME:.involvedObject.name,MESSAGE:.message' \
+    --no-headers 2>/dev/null | tail -n "$EVENTS_LIMIT" || true)"
+  if [[ -z "$EVENTS_TEXT" ]]; then
+    log_ok "No Warning events found."
+  else
+    local n
+    n="$(printf '%s\n' "$EVENTS_TEXT" | grep -c . || true)"
+    log_warn "Found ${n} recent Warning event(s) (showing at most ${EVENTS_LIMIT})."
+  fi
+}
+
+fetch_crit_pod_logs() {
+  [[ "$LOGS_TAIL" -le 0 ]] && return
+  local entry name comp
+  for entry in "${UNHEALTHY_PODS[@]}"; do
+    IFS='|' read -r name comp _ready _total _status _restarts verdict _reason <<<"$entry"
+    [[ "$verdict" != "CRIT" ]] && continue
+    log_info "Fetching last ${LOGS_TAIL} log line(s) for CRIT pod ${name} (read-only)..."
+    {
+      printf '=== %s (previous container instance, if any) ===\n' "$name"
+      kube logs -n "$NAMESPACE" "$name" --all-containers --tail="$LOGS_TAIL" --previous 2>/dev/null || printf '(no previous instance / not available)\n'
+      printf '\n=== %s (current container instance) ===\n' "$name"
+      kube logs -n "$NAMESPACE" "$name" --all-containers --tail="$LOGS_TAIL" 2>/dev/null || printf '(logs not available)\n'
+    } >"${REPORT_DIR}/${name}.log"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+  report "======================================================================"
+  report " DX O2 Services Health Check - ${RUN_TS}"
+  report " Entry point supplied : ${ENTRY_HOST}"
+  report " Namespace            : ${NAMESPACE}"
+  report " Report directory     : ${REPORT_DIR}"
+  report "======================================================================"
+
+  md "# DX O2 Services Health Check"
+  md ""
+  md "- **Run:** ${RUN_TS}"
+  md "- **Entry point supplied:** ${ENTRY_HOST}"
+  md "- **Namespace:** \`${NAMESPACE}\`"
+  md "- **Report directory:** \`${REPORT_DIR}\`"
+
+  check_prerequisites
+  verify_cluster_reachable
+  verify_namespace
+  collect_pods
+  collect_workloads
+  collect_pvcs
+  collect_events
+  fetch_crit_pod_logs
+
+  report ""
+  report "--- Components at a glance -----------------------------------------"
+  md ""
+  md "## Components at a glance"
+  md ""
+  md "| Component | OK | Warn | Crit |"
+  md "| --- | --- | --- | --- |"
+
+  local comp ok warn crit colour
+  local sorted_components
+  sorted_components="$(printf '%s\n' "${COMPONENTS[@]}" | sort)"
+  while IFS= read -r comp; do
+    [[ -z "$comp" ]] && continue
+    ok="${COMP_OK[$comp]}"; warn="${COMP_WARN[$comp]}"; crit="${COMP_CRIT[$comp]}"
+    if [[ "$crit" -gt 0 ]]; then colour="$C_RED"
+    elif [[ "$warn" -gt 0 ]]; then colour="$C_YEL"
+    else colour="$C_GRN"
+    fi
+    report "$(printf '  %s%-28s ok:%-3s warn:%-3s crit:%-3s%s' "$colour" "$comp" "$ok" "$warn" "$crit" "$C_RST")"
+    md "| ${comp} | ${ok} | ${warn} | ${crit} |"
+  done <<<"$sorted_components"
+
+  report ""
+  report "  Reference - known DX O2 on-prem chart/component names (for context"
+  report "  only, this list is NOT used to pass/fail anything above):"
+  report "    $(join_sp $KNOWN_DXI_COMPONENTS)"
+
+  md ""
+  md "_Reference - known DX O2 on-prem chart/component names (context only,_"
+  md "_not used to pass/fail anything above): ${KNOWN_DXI_COMPONENTS}._"
+
+  report ""
+  report "--- Unhealthy pods ---------------------------------------------------"
+  md ""
+  md "## Unhealthy pods"
+  md ""
+  if [[ "${#UNHEALTHY_PODS[@]}" -eq 0 ]]; then
+    report "  All ${TOTAL_PODS} pod(s) across ${#COMPONENTS[@]} component group(s) look healthy."
+    md "All ${TOTAL_PODS} pod(s) across ${#COMPONENTS[@]} component group(s) look healthy."
+  else
+    md "| Pod | Component | Ready | Status | Restarts | Verdict | Reason |"
+    md "| --- | --- | --- | --- | --- | --- | --- |"
+    local entry name comp ready total status restarts verdict reason colour
+    for entry in "${UNHEALTHY_PODS[@]}"; do
+      IFS='|' read -r name comp ready total status restarts verdict reason <<<"$entry"
+      colour="$C_YEL"; [[ "$verdict" == "CRIT" ]] && colour="$C_RED"
+      report "$(printf '  %s[%s]%s %-45s comp=%-20s ready=%s/%s status=%-20s restarts=%-4s %s' "$colour" "$verdict" "$C_RST" "$name" "$comp" "$ready" "$total" "$status" "$restarts" "$reason")"
+      md "| ${name} | ${comp} | ${ready}/${total} | ${status} | ${restarts} | ${verdict} | ${reason} |"
+    done
+    if [[ "$LOGS_TAIL" -gt 0 ]]; then
+      report "  (Log excerpts for CRIT pods saved under ${REPORT_DIR}/<pod>.log)"
+      md "_Log excerpts for CRIT pods saved under \`${REPORT_DIR}\`._"
+    fi
+  fi
+
+  report ""
+  report "--- Workload rollout status (Deployments/StatefulSets/DaemonSets) ---"
+  md ""
+  md "## Workload rollout status"
+  md ""
+  if [[ -z "$WORKLOADS_TABLE" ]]; then
+    report "  No Deployments/StatefulSets/DaemonSets found in namespace '${NAMESPACE}'."
+    md "No Deployments/StatefulSets/DaemonSets found in namespace \`${NAMESPACE}\`."
+  else
+    md "| Kind | Name | Ready | Verdict |"
+    md "| --- | --- | --- | --- |"
+    local kind name readydesired verdict colour
+    while IFS=',' read -r kind name readydesired verdict; do
+      [[ -z "$kind" ]] && continue
+      colour="$C_GRN"; [[ "$verdict" == "WARN" ]] && colour="$C_YEL"; [[ "$verdict" == "CRIT" ]] && colour="$C_RED"
+      report "$(printf '  %s%-12s %-40s ready=%-8s %s%s' "$colour" "$kind" "$name" "$readydesired" "$verdict" "$C_RST")"
+      md "| ${kind} | ${name} | ${readydesired} | ${verdict} |"
+    done <<<"$WORKLOADS_TABLE"
+  fi
+
+  report ""
+  report "--- PersistentVolumeClaims -------------------------------------------"
+  md ""
+  md "## PersistentVolumeClaims"
+  md ""
+  if [[ -z "$PVC_TABLE" ]]; then
+    report "  No PersistentVolumeClaims found in namespace '${NAMESPACE}'."
+    md "No PersistentVolumeClaims found in namespace \`${NAMESPACE}\`."
+  else
+    md "| Name | Status | Verdict |"
+    md "| --- | --- | --- |"
+    local pname pstatus pverdict colour
+    while IFS=',' read -r pname pstatus pverdict; do
+      [[ -z "$pname" ]] && continue
+      colour="$C_GRN"; [[ "$pverdict" == "WARN" ]] && colour="$C_YEL"; [[ "$pverdict" == "CRIT" ]] && colour="$C_RED"
+      report "$(printf '  %s%-40s %-12s %s%s' "$colour" "$pname" "$pstatus" "$pverdict" "$C_RST")"
+      md "| ${pname} | ${pstatus} | ${pverdict} |"
+    done <<<"$PVC_TABLE"
+  fi
+
+  report ""
+  report "--- Recent Warning events --------------------------------------------"
+  md ""
+  md "## Recent Warning events"
+  md ""
+  if [[ -z "$EVENTS_TEXT" ]]; then
+    report "  None."
+    md "None."
+  else
+    printf '%s\n' "$EVENTS_TEXT" | while IFS= read -r line; do report "  ${line}"; done
+    md '```'
+    printf '%s\n' "$EVENTS_TEXT" >>"$MD_FILE"
+    md '```'
+  fi
+
+  report ""
+  report "--- Notes ---------------------------------------------------------------"
+  report "  * This is a single point-in-time snapshot, not continuous monitoring."
+  report "  * Component grouping is a generic Deployment/StatefulSet pod-naming"
+  report "    heuristic, NOT DX O2-specific - cross-check anything surprising"
+  report "    against the DX O2 'Cluster Management > Services' UI page or"
+  report "    'kubectl describe pod' before acting."
+  report "  * Full per-pod data for trending/spreadsheets: ${PODS_CSV}"
+  report "======================================================================"
+
+  md ""
+  md "## Notes"
+  md ""
+  md "- This is a single point-in-time snapshot, not continuous monitoring."
+  md "- Component grouping is a generic Deployment/StatefulSet pod-naming"
+  md "  heuristic, NOT DX O2-specific - cross-check anything surprising against"
+  md "  the DX O2 \"Cluster Management > Services\" UI page or"
+  md "  \`kubectl describe pod\` before acting."
+  md "- Full per-pod data for trending/spreadsheets: \`${PODS_CSV}\`."
+
+  log_ok "Done. Summary: ${SUMMARY_FILE} (Markdown: ${MD_FILE})"
+
+  if [[ "${#UNHEALTHY_PODS[@]}" -gt 0 ]]; then
+    return 3
+  fi
+  return 0
+}
+
+rc=0
+main || rc=$?
+exit "$rc"

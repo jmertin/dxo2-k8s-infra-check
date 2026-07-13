@@ -1,5 +1,7 @@
 # Quickstart
 
+## dxo2_infra_eval.sh - hardware/load evaluation
+
 1. Run this from a machine that already has a working `kubectl` pointed
    at your DX O2 cluster - the bastion host is typically the natural
    place, since that's usually where cluster administration is already
@@ -42,13 +44,13 @@
 6. Re-run periodically (weekly, or after onboarding a batch of new
    agents) and diff `nodes.csv` across runs to see the trend.
 
-## Limiting the scan
+### Limiting the scan
 
 ```sh
 ./dxo2_infra_eval.sh <entry-host> --nodes node1,node2
 ```
 
-## Troubleshooting
+### Troubleshooting
 
 - `kubectl` errors immediately -> your kubeconfig isn't pointed at the
   cluster, or the API isn't reachable from this machine.
@@ -59,3 +61,64 @@
   `iostat`/`mpstat`, `nfs-utils` for `nfsiostat`) isn't installed on that
   node. The script tells you which package to ask the node admin to add;
   it will never install it for you.
+
+## dxo2_services_check.sh - DX O2 service health check
+
+1. Same starting point: run from a machine with `kubectl` already pointed
+   at your DX O2 cluster.
+
+2. (Optional) Copy the config template if you want different defaults
+   than the namespace prompt:
+
+   ```sh
+   cp dxo2_services_check.conf.example dxo2_services_check.conf
+   ```
+
+3. Run it - if you omit `-n`, you'll be prompted for the namespace with
+   `dxi` as the default:
+
+   ```sh
+   ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip>
+   ```
+
+   Or specify it directly (e.g. for cron/non-interactive use):
+
+   ```sh
+   ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi
+   ```
+
+4. If something looks unhealthy and you want a peek at why, re-run with
+   log fetching enabled (still read-only, only touches already-unhealthy
+   pods):
+
+   ```sh
+   ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 50
+   ```
+
+5. Read the output - same layout as `dxo2_infra_eval.sh`:
+   - `dxo2_services_check_reports/<timestamp>/summary.md` - clean Markdown,
+     safe to view outside a terminal (e.g. Windows).
+   - `dxo2_services_check_reports/<timestamp>/summary.txt` - colourized
+     plain text, matches the console output.
+   - `dxo2_services_check_reports/<timestamp>/pods.csv` - one row per pod,
+     for trending across runs.
+   - `dxo2_services_check_reports/<timestamp>/<pod>.log` - only created per
+     CRIT pod when `--logs-tail` was used.
+
+6. Exit code doubles as a quick health signal for scripting: `0` = every
+   pod healthy, `3` = at least one WARN/CRIT pod found, `2` = couldn't
+   reach the cluster/namespace, `1` = usage/prerequisite error.
+
+### Troubleshooting
+
+- Namespace not found -> the error message lists the namespaces that
+  actually exist on the cluster; double check the `-n` value.
+- A component grouping looks wrong (e.g. two unrelated services grouped
+  together, or one service split into two groups) -> this is a generic
+  Deployment/StatefulSet pod-naming heuristic, not DX O2-specific (see
+  README.md) - it's a readability aid, not a source of truth. Check
+  `pods.csv` or `kubectl get pods -n <ns>` directly if in doubt.
+- This tool has not yet been validated against a real DX O2 deployment
+  (only against synthetic test fixtures) - if a check looks wrong for
+  your cluster, that's expected on a first run; treat it as feedback to
+  refine, not as ground truth on its own.
