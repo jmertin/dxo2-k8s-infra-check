@@ -19,3 +19,9 @@ CSV load-average field). Added `--ssh-domain`/`-d` to try
 2026-07-13 @ 13:05 - Removed references to the specific engagement/site
 name and the local deployment notes used to set initial context; the
 script and docs now describe the environment generically.
+
+2026-07-13 @ 13:45 - Added a `summary.md` Markdown report alongside the
+existing colourized `summary.txt`, since the latter embeds raw ANSI escape
+codes that display as garbage in plain-text viewers (e.g. Notepad on
+Windows). `summary.md` has no colour codes and renders the same content as
+proper Markdown tables/code blocks.

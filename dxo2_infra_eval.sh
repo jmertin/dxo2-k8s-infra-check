@@ -275,13 +275,36 @@ RAW_DIR="${REPORT_DIR}/raw"
 mkdir -p "$RAW_DIR"
 LOG_FILE="${REPORT_DIR}/run.log"
 SUMMARY_FILE="${REPORT_DIR}/summary.txt"
+MD_FILE="${REPORT_DIR}/summary.md"
 CSV_FILE="${REPORT_DIR}/nodes.csv"
 : >"$LOG_FILE"
 : >"$SUMMARY_FILE"
+: >"$MD_FILE"
 printf 'node,role,cpu_cap_cores,mem_cap_gb,kubectl_cpu_pct,kubectl_mem_pct,load_avg,os_mem_used_pct,disk_max_used_pct,iostat_max_util_pct,cpu_steal_pct,nfs_avg_rtt_ms,hung_task_events,oom_events,ssh_mode\n' >"$CSV_FILE"
 
 report() {
   printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
+}
+
+# Appends a line to the Markdown report. Deliberately never receives ANSI
+# colour codes (unlike report()/summary.txt) - summary.md is meant to
+# render correctly in plain-text viewers (e.g. Notepad on Windows, which
+# shows raw ANSI escapes as garbage) as well as any Markdown renderer.
+md() {
+  printf '%s\n' "$*" >>"$MD_FILE"
+}
+
+# Converts a CSV file (first line = header) into a GitHub-flavoured
+# Markdown table.
+csv_to_md_table() {
+  awk -F',' '
+    NR==1 {
+      printf "|"; for (i=1;i<=NF;i++) printf " %s |", $i; print "";
+      printf "|"; for (i=1;i<=NF;i++) printf " --- |"; print "";
+      next
+    }
+    { printf "|"; for (i=1;i<=NF;i++) printf " %s |", $i; print "" }
+  ' "$1"
 }
 
 # ---------------------------------------------------------------------------
@@ -771,6 +794,13 @@ main() {
   report " Report directory          : ${REPORT_DIR}"
   report "======================================================================"
 
+  md "# DX O2 Infrastructure Evaluation"
+  md ""
+  md "- **Run:** ${RUN_TS}"
+  md "- **Entry point supplied:** ${ENTRY_HOST}"
+  md "- **SSH node-level collection:** $([[ $SKIP_SSH -eq 1 ]] && echo "disabled (--skip-ssh)" || echo "enabled (user: ${SSH_USER})")"
+  md "- **Report directory:** \`${REPORT_DIR}\`"
+
   check_prerequisites
   verify_cluster_reachable
   discover_nodes
@@ -780,20 +810,42 @@ main() {
 
   report ""
   report "--- Cluster capacity vs. current usage -------------------------------"
-  local cpu_used_pct mem_used_pct
+  local cpu_used_pct mem_used_pct cpu_headroom mem_headroom
   cpu_used_pct="$(awk -v a="$TOTAL_USED_CPU_M" -v b="$TOTAL_ALLOC_CPU_M" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
   mem_used_pct="$(awk -v a="$TOTAL_USED_MEM_MI" -v b="$TOTAL_ALLOC_MEM_MI" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
+  cpu_headroom=$(( TOTAL_ALLOC_CPU_M/1000 - BASELINE_RECOMMENDED_CPU ))
+  mem_headroom=$(( TOTAL_ALLOC_MEM_MI/1024 - BASELINE_RECOMMENDED_MEM_GB ))
   report "  Allocatable CPU   : $(( TOTAL_ALLOC_CPU_M / 1000 )) cores  (recommended baseline: ${BASELINE_RECOMMENDED_CPU} cores)"
   report "  Allocatable Memory: $(( TOTAL_ALLOC_MEM_MI / 1024 )) GiB  (recommended baseline: ${BASELINE_RECOMMENDED_MEM_GB} GB)"
   report "  Currently used CPU: $(( TOTAL_USED_CPU_M / 1000 )) cores ($(colourize_pct "$cpu_used_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") of allocatable)"
   report "  Currently used Mem: $(( TOTAL_USED_MEM_MI / 1024 )) GiB ($(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") of allocatable)"
-  report "  Headroom above the DX O2 recommended baseline: $(( TOTAL_ALLOC_CPU_M/1000 - BASELINE_RECOMMENDED_CPU )) CPU cores, $(( TOTAL_ALLOC_MEM_MI/1024 - BASELINE_RECOMMENDED_MEM_GB )) GB RAM."
+  report "  Headroom above the DX O2 recommended baseline: ${cpu_headroom} CPU cores, ${mem_headroom} GB RAM."
   report "  (Adjust BASELINE_RECOMMENDED_* in the config file to match the sizing profile - small/medium/large - actually deployed; see the DX O2 26.1 sizing guide.)"
+
+  md ""
+  md "## Cluster capacity vs. current usage"
+  md ""
+  md "| Metric | Value |"
+  md "| --- | --- |"
+  md "| Allocatable CPU | $(( TOTAL_ALLOC_CPU_M / 1000 )) cores (recommended baseline: ${BASELINE_RECOMMENDED_CPU}) |"
+  md "| Allocatable Memory | $(( TOTAL_ALLOC_MEM_MI / 1024 )) GiB (recommended baseline: ${BASELINE_RECOMMENDED_MEM_GB} GB) |"
+  md "| Currently used CPU | $(( TOTAL_USED_CPU_M / 1000 )) cores (${cpu_used_pct}% of allocatable) |"
+  md "| Currently used Memory | $(( TOTAL_USED_MEM_MI / 1024 )) GiB (${mem_used_pct}% of allocatable) |"
+  md "| Headroom above recommended baseline | ${cpu_headroom} CPU cores, ${mem_headroom} GB RAM |"
+  md ""
+  md "_Adjust \`BASELINE_RECOMMENDED_*\` in the config file to match the sizing profile actually deployed; see the DX O2 26.1 sizing guide._"
 
   if [[ -n "$CLUSTER_TOP_PODS" ]]; then
     report ""
     report "--- Top pods by CPU/memory (kubectl top pods -A) ----------------------"
     printf '%s\n' "$CLUSTER_TOP_PODS" | while read -r line; do report "  ${line}"; done
+
+    md ""
+    md "## Top pods by CPU/memory (\`kubectl top pods -A\`)"
+    md ""
+    md '```'
+    printf '%s\n' "$CLUSTER_TOP_PODS" >>"$MD_FILE"
+    md '```'
   fi
 
   report ""
@@ -830,6 +882,11 @@ main() {
     done
   fi
 
+  md ""
+  md "## Per-host metrics (nodes + NFS storage)"
+  md ""
+  csv_to_md_table "$CSV_FILE" >>"$MD_FILE"
+
   report ""
   report "--- Notes ---------------------------------------------------------------"
   report "  * This is a single point-in-time snapshot. Re-run periodically (e.g. via"
@@ -845,7 +902,22 @@ main() {
   report "  * Structured per-node data for trending/spreadsheets: ${CSV_FILE}"
   report "======================================================================"
 
-  log_ok "Done. Summary: ${SUMMARY_FILE}"
+  md ""
+  md "## Notes"
+  md ""
+  md "- This is a single point-in-time snapshot. Re-run periodically (e.g. via an"
+  md "  operator-scheduled cron job) and compare \`nodes.csv\` over time to see the"
+  md "  trend as more agents are onboarded - a single run cannot predict future"
+  md "  headroom by itself."
+  md "- CPU steal time and kernel hung-task/OOM log lines are called out explicitly"
+  md "  because a platform running on a VMware/ESX cluster can behave abnormally"
+  md "  under sustained load (hypervisor contention). Non-zero steal time or"
+  md "  repeated hung-task lines are early warning signs worth escalating to the"
+  md "  VMware/infrastructure team."
+  md "- Full raw command output per host is kept under \`${RAW_DIR}\`."
+  md "- Structured per-node data for trending/spreadsheets: \`${CSV_FILE}\`."
+
+  log_ok "Done. Summary: ${SUMMARY_FILE} (Markdown: ${MD_FILE})"
 }
 
 main "$@"

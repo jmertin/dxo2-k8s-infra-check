@@ -53,7 +53,9 @@ so it can never impact it:
    (`nfsiostat`), CPU steal time (`vmstat`), and recent kernel
    hung-task/OOM log lines. SSH is entirely optional (`--skip-ssh`) - the
    tool degrades gracefully to kubectl-only figures without it.
-5. Writes a human-readable summary, a CSV (for trending across repeated
+5. Writes a Markdown summary (`summary.md` - renders cleanly everywhere,
+   including plain-text viewers on Windows, unlike the colourized
+   `summary.txt`/terminal output), a CSV (for trending across repeated
    runs as agents are added), and full raw per-host output.
 
 ## Requirements
@@ -81,7 +83,7 @@ See `QUICKSTART.md` for a walk-through.
 | --- | --- |
 | `dxo2_infra_eval.sh` | The evaluation script |
 | `dxo2_infra_eval.conf.example` | Config template - copy to `dxo2_infra_eval.conf` (git-ignored) to override defaults |
-| `dxo2_infra_eval_reports/<timestamp>/` | Generated output: `summary.txt`, `nodes.csv`, `run.log`, `raw/<host>.log` |
+| `dxo2_infra_eval_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `nodes.csv`, `run.log`, `raw/<host>.log` |
 | `QUICKSTART.md` | Minimal steps to run the tool |
 | `CHANGELOG.md` | Dated history of changes |
 

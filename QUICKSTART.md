@@ -27,7 +27,13 @@
 
 5. Read the output:
    - Console output is a live colourized summary.
-   - `dxo2_infra_eval_reports/<timestamp>/summary.txt` - same summary, saved.
+   - `dxo2_infra_eval_reports/<timestamp>/summary.md` - the same summary as
+     clean Markdown (tables, no colour codes) - open this one if you're
+     viewing it outside a terminal, e.g. on Windows, since a plain-text
+     viewer there will otherwise show raw ANSI escape codes from
+     `summary.txt`.
+   - `dxo2_infra_eval_reports/<timestamp>/summary.txt` - same summary, as
+     colourized plain text (matches what was printed to the console).
    - `dxo2_infra_eval_reports/<timestamp>/nodes.csv` - one row per host, for
      tracking over time as you onboard more agents.
    - `dxo2_infra_eval_reports/<timestamp>/raw/<host>.log` - full raw command
