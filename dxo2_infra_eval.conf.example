@@ -49,9 +49,9 @@ NFS_RTT_WARN_MS=10
 NFS_RTT_CRIT_MS=50
 
 # Reference sizing baseline to compare current allocatable cluster capacity
-# against. Defaults reflect the "Small installation" profile observed in
-# DXO2-ONPREM-DEPLOYMENT.md for DX O2 26.1. Adjust to match the profile
-# actually deployed in your environment - see the DX O2 26.1 sizing guide:
+# against. Defaults reflect the "Small installation" profile for DX O2 26.1.
+# Adjust to match the profile actually deployed in your environment - see
+# the DX O2 26.1 sizing guide:
 # https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1.html
 BASELINE_RECOMMENDED_CPU=51
 BASELINE_RECOMMENDED_MEM_GB=291

@@ -1,8 +1,9 @@
 # Quickstart
 
 1. Run this from a machine that already has a working `kubectl` pointed
-   at your DX O2 cluster (the bastion host is the natural place, per
-   `DXO2-BASTION-CONFIG.md`).
+   at your DX O2 cluster - the bastion host is typically the natural
+   place, since that's usually where cluster administration is already
+   done from.
 
 2. (Optional) Copy the config template and adjust the SSH user if it's
    not `root`:

@@ -32,13 +32,12 @@
 #               checks below for what to install where if something is
 #               missing; this script never installs anything on its own.
 #
-# Context:      See the accompanying README.md and the DXO2-*.md notes in
-#               this directory for the environment this was built against.
-#               A prior "Lessons Learned" note explicitly flags that this
-#               platform running on VMware/ESX can behave abnormally under
-#               sustained load ("legs in bitumen") - this is why CPU steal
-#               time and kernel hung-task/OOM log lines are collected
-#               explicitly, on top of the usual CPU/Mem/Disk/NFS figures.
+# Context:      See the accompanying README.md for the environment this was
+#               built against. Running DX O2 on a VMware/ESX cluster instead
+#               of bare metal can introduce hypervisor contention under
+#               sustained load - this is why CPU steal time and kernel
+#               hung-task/OOM log lines are collected explicitly, on top of
+#               the usual CPU/Mem/Disk/NFS figures.
 #
 # References:
 #   - DX O2 SaaS agents:  https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-apm-agents/SaaS.html
@@ -82,8 +81,8 @@ NFS_RTT_WARN_MS=10
 NFS_RTT_CRIT_MS=50
 
 # Reference baseline from the DX O2 26.1 sizing guide ("Small installation"
-# profile observed in DXO2-ONPREM-DEPLOYMENT.md). Override in the config
-# file to match the profile actually deployed in your environment.
+# profile). Override in the config file to match the profile actually
+# deployed in your environment.
 BASELINE_RECOMMENDED_CPU=51
 BASELINE_RECOMMENDED_MEM_GB=291
 BASELINE_RECOMMENDED_PODS=180
@@ -726,7 +725,7 @@ collect_host_metrics() {
   report "  ${name} (${role}) load_avg=${loadavg} mem=$(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk_max=$(colourize_pct "$disk_max_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT") io_util_max=$(colourize_pct "$iostat_max_util" 70 90) cpu_steal=$(colourize_pct "$steal_pct" "$STEAL_WARN_PCT" "$STEAL_CRIT_PCT") nfs_rtt=${nfs_rtt}ms hung_task_lines=${hung_n} oom_lines=${oom_n}"
 
   if [[ "$steal_pct" != "NA" ]] && awk -v v="$steal_pct" -v w="$STEAL_WARN_PCT" 'BEGIN{exit !(v>=w)}'; then
-    log_warn "Host ${name}: CPU steal time is ${steal_pct}% - this is the classic sign of ESX/hypervisor contention flagged in DXO2-LESSONS-LEARNED.md ('legs in bitumen' under load)."
+    log_warn "Host ${name}: CPU steal time is ${steal_pct}% - this is the classic sign of ESX/hypervisor contention under sustained load."
   fi
   if [[ "$hung_n" -gt 0 ]]; then
     log_warn "Host ${name}: ${hung_n} kernel hung-task / NFS-not-responding log line(s) in the last 2 hours - see ${RAW_DIR}/${name}.log"
@@ -838,8 +837,8 @@ main() {
   report "    the trend as more agents are onboarded - a single run cannot predict"
   report "    future headroom by itself."
   report "  * CPU steal time and kernel hung-task/OOM log lines are called out"
-  report "    explicitly because DXO2-LESSONS-LEARNED.md records that this platform"
-  report "    on a VMware/ESX cluster can behave abnormally under sustained load."
+  report "    explicitly because a platform running on a VMware/ESX cluster can"
+  report "    behave abnormally under sustained load (hypervisor contention)."
   report "    Non-zero steal time or repeated hung-task lines are early warning"
   report "    signs worth escalating to the VMware/infrastructure team."
   report "  * Full raw command output per host is kept under: ${RAW_DIR}"

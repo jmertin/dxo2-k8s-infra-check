@@ -7,8 +7,8 @@ to help answer one question: **does the current hardware (running on a
 VMware/ESX cluster) have headroom to absorb additional monitored agents
 over time, or is it already under pressure?**
 
-It was written against the environment documented in the `DXO2-*.md` files
-in this directory (CED Interforze on-prem deployment notes) and the
+It was written against a production DX O2 on-prem deployment running on a
+VMware/ESX cluster, with NFS-backed persistent storage, and against the
 official Broadcom documentation:
 
 - DX O2 SaaS agents: https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-apm-agents/SaaS.html
@@ -16,13 +16,11 @@ official Broadcom documentation:
 
 ## Why this exists
 
-`DXO2-LESSONS-LEARNED.md` records that this platform, when run on a
-VMware/ESX cluster instead of bare metal, "will behave as having its legs
-in bitumen" under sustained load - a classic symptom of hypervisor/CPU
-contention. The script therefore treats **CPU steal time** and **kernel
-hung-task / NFS-not-responding / OOM-killer log lines** as first-class
-metrics, not an afterthought, alongside the usual CPU/memory/disk/NFS
-utilization figures.
+Running this platform on a VMware/ESX cluster instead of bare metal can
+introduce hypervisor/CPU contention under sustained load. The script
+therefore treats **CPU steal time** and **kernel hung-task /
+NFS-not-responding / OOM-killer log lines** as first-class metrics, not an
+afterthought, alongside the usual CPU/memory/disk/NFS utilization figures.
 
 ## Safety model - this is READ-ONLY
 
@@ -86,7 +84,6 @@ See `QUICKSTART.md` for a walk-through.
 | `dxo2_infra_eval_reports/<timestamp>/` | Generated output: `summary.txt`, `nodes.csv`, `run.log`, `raw/<host>.log` |
 | `QUICKSTART.md` | Minimal steps to run the tool |
 | `CHANGELOG.md` | Dated history of changes |
-| `DXO2-*.md` | Deployment notes this tool was built against |
 
 ## Limitations
 

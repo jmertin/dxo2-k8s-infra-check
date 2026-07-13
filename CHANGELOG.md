@@ -5,6 +5,17 @@ infrastructure evaluation tool for the DX O2 on-prem cluster. Auto-discovers
 nodes and NFS backends via kubectl (no hard-coded IPs), collects
 CPU/memory/disk/disk-I/O/NFS-I/O metrics via `kubectl top` and optional SSH
 to each node, with CPU steal-time and kernel hung-task/OOM detection called
-out explicitly per the VMware/ESX behavior documented in
-`DXO2-LESSONS-LEARNED.md`. Added supporting `dxo2_infra_eval.conf.example`,
-`README.md`, `QUICKSTART.md`, and `.gitignore`.
+out explicitly to catch VMware/ESX hypervisor-contention behavior. Added
+supporting `dxo2_infra_eval.conf.example`, `README.md`, `QUICKSTART.md`, and
+`.gitignore`.
+
+2026-07-13 @ 12:46 - Fixed several bugs found by live-testing against a real
+k3s cluster (IFS/read parsing crash, unguarded grep/getent under
+set -e+pipefail, remote command flattened/mis-parsed by ssh, kubectl-top
+sort not actually sorting, CPU steal-time column misdetection, comma-broken
+CSV load-average field). Added `--ssh-domain`/`-d` to try
+`<node-name>.<domain>` before a node's InternalIP.
+
+2026-07-13 @ 13:05 - Removed references to the specific engagement/site
+name and the local deployment notes used to set initial context; the
+script and docs now describe the environment generically.
