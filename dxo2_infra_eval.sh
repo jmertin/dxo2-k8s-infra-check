@@ -59,6 +59,7 @@ readonly RUN_TS="$(date +%Y%m%d_%H%M%S)"
 
 SSH_USER="root"
 SSH_KEY=""
+SSH_DOMAIN=""
 SAMPLE_SECONDS=2
 SAMPLE_COUNT=3
 SKIP_SSH=0
@@ -97,6 +98,10 @@ else
 fi
 
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+# Space-joins array elements regardless of the global IFS=$'\n\t' set above
+# (a bare "${arr[*]}" would join with a newline instead).
+join_sp() { local IFS=' '; printf '%s' "$*"; }
 
 log_info() {
   printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$*"
@@ -139,6 +144,10 @@ Options:
   -k, --kubeconfig <path>   kubeconfig file to use (default: \$KUBECONFIG or ~/.kube/config)
   -u, --ssh-user <user>     SSH user for node-level metrics (default: ${SSH_USER})
   -i, --ssh-key <path>      SSH private key to use (default: ssh-agent / default identity)
+  -d, --ssh-domain <domain> DNS domain to append to each node's Kubernetes name (e.g. "example.com"
+                            tries "<node-name>.example.com" first) before falling back to the
+                            node's InternalIP - useful when InternalIPs are not routable from
+                            wherever this script runs but per-node DNS names are
   -n, --nodes <list>        Comma separated list of node names to limit the scan to
       --skip-ssh            Do not attempt SSH; collect kubectl-derived metrics only
   -o, --output-dir <path>   Directory to write reports to (default: ${OUTPUT_BASE_DIR})
@@ -230,6 +239,7 @@ while [[ $# -gt 0 ]]; do
     -k|--kubeconfig) KUBECONFIG_ARG="${2:-}"; shift 2 ;;
     -u|--ssh-user) SSH_USER="${2:-}"; shift 2 ;;
     -i|--ssh-key) SSH_KEY="${2:-}"; shift 2 ;;
+    -d|--ssh-domain) SSH_DOMAIN="${2:-}"; shift 2 ;;
     -n|--nodes) NODE_FILTER="${2:-}"; shift 2 ;;
     --skip-ssh) SKIP_SSH=1; shift ;;
     -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
@@ -300,8 +310,8 @@ verify_cluster_reachable() {
     api_server="$(kube config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
     api_server="${api_server#https://}"; api_server="${api_server#http://}"; api_server="${api_server%%:*}"
     if [[ -n "$api_server" ]]; then
-      ip1="$(getent hosts "$api_server" 2>/dev/null | awk '{print $1}' | head -n1)"
-      ip2="$(getent hosts "$ENTRY_HOST" 2>/dev/null | awk '{print $1}' | head -n1)"
+      ip1="$(getent hosts "$api_server" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+      ip2="$(getent hosts "$ENTRY_HOST" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
       if [[ -n "$ip1" && -n "$ip2" && "$ip1" != "$ip2" ]]; then
         log_warn "kubeconfig API server (${api_server} -> ${ip1}) resolves differently than the supplied entry point (${ENTRY_HOST} -> ${ip2})."
         log_warn "  -> Continuing anyway, but double-check you targeted the intended cluster."
@@ -349,7 +359,7 @@ discover_nodes() {
     log_err "No nodes discovered via kubectl (check --nodes filter if used). Aborting."
     exit 2
   fi
-  log_ok "Discovered ${#NODE_NAMES[@]} node(s): ${NODE_NAMES[*]}"
+  log_ok "Discovered ${#NODE_NAMES[@]} node(s): $(join_sp "${NODE_NAMES[@]}")"
 }
 
 # ---------------------------------------------------------------------------
@@ -366,7 +376,7 @@ discover_nfs_targets() {
   if [[ "${#NFS_TARGETS[@]}" -eq 0 ]]; then
     log_warn "No NFS-backed PersistentVolumes found via kubectl. NFS I/O will only be reported from mounts already present on each probed host."
   else
-    log_ok "NFS backend(s) in use: ${NFS_TARGETS[*]}"
+    log_ok "NFS backend(s) in use: $(join_sp "${NFS_TARGETS[@]}")"
   fi
 }
 
@@ -382,9 +392,12 @@ collect_cluster_top() {
   log_info "Collecting live cluster utilization via 'kubectl top' (requires metrics-server)..."
   if kube top nodes >/dev/null 2>&1; then
     CLUSTER_TOP_NODES="$(kube top nodes --no-headers 2>/dev/null || true)"
-    CLUSTER_TOP_PODS="$(kube top pods -A --no-headers 2>/dev/null | sort -t' ' -k4 -h -r | head -n 15 || true)"
+    # No -t here on purpose: kubectl's column-aligned output uses runs of
+    # spaces, and sort's default field-splitting (unlike -t' ') collapses
+    # those runs so -k4 actually lands on the MEMORY(bytes) column.
+    CLUSTER_TOP_PODS="$(kube top pods -A --no-headers 2>/dev/null | sort -k4 -h -r | head -n 15 || true)"
     local name cpu_cores cpu_pct mem_bytes mem_pct
-    while read -r name cpu_cores cpu_pct mem_bytes mem_pct; do
+    while IFS=' ' read -r name cpu_cores cpu_pct mem_bytes mem_pct; do
       [[ -z "$name" ]] && continue
       KTOP_CPU_PCT["$name"]="${cpu_pct%\%}"
       KTOP_MEM_PCT["$name"]="${mem_pct%\%}"
@@ -440,7 +453,13 @@ SSH_OPTS=(
   -o ControlPersist=120
 )
 
-declare -A NODE_SSH_MODE=() # direct | jump | none
+# Keyed by a logical host key (node name), not by IP - the resolved
+# NODE_SSH_HOST value is whichever candidate (FQDN, InternalIP) actually
+# worked, since a node's Kubernetes InternalIP is frequently not routable
+# from wherever this script is run (e.g. a bastion/jump box outside the
+# cluster's private LAN) even though a DNS name for the same host is.
+declare -A NODE_SSH_MODE=() # direct-fqdn | direct-ip | jump | none
+declare -A NODE_SSH_HOST=() # the actual host string that worked
 
 _ssh_direct() {
   local host="$1"; shift
@@ -458,26 +477,53 @@ _ssh_jump() {
   "${cmd[@]}" "$@"
 }
 
+# detect_ssh_mode <cache_key> <ip> [preferred_fqdn]
+#
+# Tries, in order: a preferred FQDN (e.g. "<node-name>.<ssh-domain>") direct,
+# the node's InternalIP direct, then the InternalIP via an SSH jump through
+# ENTRY_HOST. The winning host/mode is cached under <cache_key> so later
+# calls for the same host reuse it instead of re-probing.
 detect_ssh_mode() {
-  local host="$1"
-  if [[ -n "${NODE_SSH_MODE[$host]:-}" ]]; then
+  local key="$1" ip="$2" preferred="${3:-}"
+  if [[ -n "${NODE_SSH_MODE[$key]:-}" ]]; then
     return 0
   fi
-  if _ssh_direct "$host" true >/dev/null 2>&1; then
-    NODE_SSH_MODE["$host"]="direct"
-  elif _ssh_jump "$host" true >/dev/null 2>&1; then
-    NODE_SSH_MODE["$host"]="jump"
+  if [[ -n "$preferred" ]] && _ssh_direct "$preferred" true >/dev/null 2>&1; then
+    NODE_SSH_MODE["$key"]="direct-fqdn"; NODE_SSH_HOST["$key"]="$preferred"
+  elif _ssh_direct "$ip" true >/dev/null 2>&1; then
+    NODE_SSH_MODE["$key"]="direct-ip"; NODE_SSH_HOST["$key"]="$ip"
+  elif _ssh_jump "$ip" true >/dev/null 2>&1; then
+    NODE_SSH_MODE["$key"]="jump"; NODE_SSH_HOST["$key"]="$ip"
   else
-    NODE_SSH_MODE["$host"]="none"
+    NODE_SSH_MODE["$key"]="none"; NODE_SSH_HOST["$key"]=""
   fi
 }
 
 remote_exec() {
-  local host="$1"; shift
-  detect_ssh_mode "$host"
-  case "${NODE_SSH_MODE[$host]}" in
-    direct) _ssh_direct "$host" "$@" ;;
-    jump)   _ssh_jump "$host" "$@" ;;
+  local key="$1"; shift
+  case "${NODE_SSH_MODE[$key]:-}" in
+    direct-fqdn|direct-ip) _ssh_direct "${NODE_SSH_HOST[$key]}" "$@" ;;
+    jump)                  _ssh_jump "${NODE_SSH_HOST[$key]}" "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+# remote_exec_script <cache_key> <script_text>
+#
+# Runs a (potentially large, multi-line) script on the target via
+# "bash -s", feeding it over the SSH session's stdin. This deliberately
+# avoids passing the script as a "bash -c <script>" command-line argument:
+# ssh flattens multiple trailing arguments into a single string and hands
+# that to the remote shell to re-parse, which would re-tokenize on every
+# space/newline/quote already inside our script and silently truncate the
+# actual command to whatever comes before the first newline. Piping via
+# stdin to "bash -s" sidesteps that entirely - the remote command line is
+# just two plain words, and the script travels as opaque stdin data.
+remote_exec_script() {
+  local key="$1" script="$2"
+  case "${NODE_SSH_MODE[$key]:-}" in
+    direct-fqdn|direct-ip) printf '%s' "$script" | _ssh_direct "${NODE_SSH_HOST[$key]}" bash -s ;;
+    jump)                  printf '%s' "$script" | _ssh_jump "${NODE_SSH_HOST[$key]}" bash -s ;;
     *) return 1 ;;
   esac
 }
@@ -614,12 +660,12 @@ write_csv_row() {
 # ---------------------------------------------------------------------------
 collect_host_metrics() {
   local name="$1" ip="$2" role="$3"
-  local cpu_cap="${4:-NA}" mem_cap_gb="${5:-NA}"
+  local cpu_cap="${4:-NA}" mem_cap_gb="${5:-NA}" preferred="${6:-}"
   local ssh_mode="none" raw=""
 
   if [[ "$SKIP_SSH" -eq 0 ]]; then
-    detect_ssh_mode "$ip"
-    ssh_mode="${NODE_SSH_MODE[$ip]}"
+    detect_ssh_mode "$name" "$ip" "$preferred"
+    ssh_mode="${NODE_SSH_MODE[$name]}"
   fi
 
   if [[ "$SKIP_SSH" -eq 1 || "$ssh_mode" == "none" ]]; then
@@ -630,8 +676,8 @@ collect_host_metrics() {
     return
   fi
 
-  log_info "Host ${name} (${ip}): collecting OS-level metrics via SSH (${ssh_mode})..."
-  if ! raw="$(remote_exec "$ip" bash -c "$(build_remote_probe)" 2>&1)"; then
+  log_info "Host ${name} (${ip}): collecting OS-level metrics via SSH (${ssh_mode} -> ${NODE_SSH_HOST[$name]})..."
+  if ! raw="$(remote_exec_script "$name" "$(build_remote_probe)" 2>&1)"; then
     log_warn "Host ${name} (${ip}): remote probe command failed - raw output (if any) saved for review."
   fi
   printf '%s\n' "$raw" >"${RAW_DIR}/${name}.log"
@@ -640,6 +686,9 @@ collect_host_metrics() {
 
   loadavg="$(parse_section "$raw" UPTIME | awk -F'load average:' '{print $2}' | sed 's/^ *//')"
   [[ -z "$loadavg" ]] && loadavg="NA"
+  # "N.NN, N.NN, N.NN" contains literal commas - unsafe as-is inside a CSV
+  # field (write_csv_row joins fields with commas and does not quote them).
+  loadavg="${loadavg//, //}"
 
   mem_total="$(parse_section "$raw" FREE | awk '/^Mem:/{print $2}')"
   mem_avail="$(parse_section "$raw" FREE | awk '/^Mem:/{print $NF}')"
@@ -652,19 +701,27 @@ collect_host_metrics() {
   disk_max_pct="$(parse_section "$raw" DF | awk 'NR>1 {gsub("%","",$6); if ($6+0>m) m=$6+0} END{if (m=="") print "NA"; else print m+0}')"
   [[ -z "$disk_max_pct" ]] && disk_max_pct="NA"
 
-  steal_pct="$(parse_section "$raw" VMSTAT | awk '$1 ~ /^[0-9]+$/ && NF>=17 {st=$NF} END{if (st=="") print "NA"; else print st+0}')"
+  # Locate the "st" (steal%) column by its position in vmstat's own header
+  # line rather than assuming it is the last field - newer procps-ng builds
+  # append a "gu" (guest%) column after "st", which would otherwise make a
+  # fixed $NF silently report guest time instead of steal time here.
+  steal_pct="$(parse_section "$raw" VMSTAT | awk '
+    /^[[:space:]]*r[[:space:]]+b[[:space:]]+swpd/ { for (i=1;i<=NF;i++) if ($i=="st") stcol=i; next }
+    stcol && $1 ~ /^[0-9]+$/ { st=$(stcol) }
+    END { if (st=="") print "NA"; else print st+0 }
+  ')"
   [[ -z "$steal_pct" ]] && steal_pct="NA"
 
   iostat_max_util="$(parse_section "$raw" IOSTAT | awk '$1 ~ /^(sd|nvme|vd|xvd|dm-)/ {u=$NF; if (u+0>m) m=u+0} END{if (m=="") print "NA"; else print m+0}')"
   [[ -z "$iostat_max_util" ]] && iostat_max_util="NA"
 
-  nfs_rtt="$(parse_section "$raw" NFSIOSTAT | grep -Eo '[0-9.]+$' | sort -n | tail -1)"
+  nfs_rtt="$(parse_section "$raw" NFSIOSTAT | grep -Eo '[0-9.]+$' | sort -n | tail -1 || true)"
   [[ -z "$nfs_rtt" ]] && nfs_rtt="NA"
 
   hung_n="$(parse_section "$raw" HUNGTASK | grep -vc '^MISSING:' || true)"
   oom_n="$(parse_section "$raw" OOM | grep -vc '^MISSING:' || true)"
 
-  write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg// /_},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},${ssh_mode}"
+  write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},${ssh_mode}"
 
   report "  ${name} (${role}) load_avg=${loadavg} mem=$(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk_max=$(colourize_pct "$disk_max_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT") io_util_max=$(colourize_pct "$iostat_max_util" 70 90) cpu_steal=$(colourize_pct "$steal_pct" "$STEAL_WARN_PCT" "$STEAL_CRIT_PCT") nfs_rtt=${nfs_rtt}ms hung_task_lines=${hung_n} oom_lines=${oom_n}"
 
@@ -696,7 +753,7 @@ compute_cluster_totals() {
 
   if [[ -n "$CLUSTER_TOP_NODES" ]]; then
     local _name cpu_cores _cpu_pct mem_bytes _mem_pct
-    while read -r _name cpu_cores _cpu_pct mem_bytes _mem_pct; do
+    while IFS=' ' read -r _name cpu_cores _cpu_pct mem_bytes _mem_pct; do
       [[ -z "$_name" ]] && continue
       TOTAL_USED_CPU_M=$(( TOTAL_USED_CPU_M + $(to_millicores "$cpu_cores") ))
       TOTAL_USED_MEM_MI=$(( TOTAL_USED_MEM_MI + $(to_mib "$mem_bytes") ))
@@ -742,10 +799,12 @@ main() {
 
   report ""
   report "--- Per-node OS-level metrics ------------------------------------------"
-  local i
+  local i preferred_fqdn
   for i in "${!NODE_NAMES[@]}"; do
+    preferred_fqdn=""
+    [[ -n "$SSH_DOMAIN" ]] && preferred_fqdn="${NODE_NAMES[$i]}.${SSH_DOMAIN}"
     collect_host_metrics "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_ROLES[$i]}" \
-      "${NODE_CPU_CAP[$i]}" "$(( $(to_mib "${NODE_MEM_CAP[$i]}") / 1024 ))"
+      "${NODE_CPU_CAP[$i]}" "$(( $(to_mib "${NODE_MEM_CAP[$i]}") / 1024 ))" "$preferred_fqdn"
   done
 
   if [[ "${#NFS_TARGETS[@]}" -gt 0 ]]; then
@@ -760,11 +819,11 @@ main() {
       resolved_ip="$server"
       if command -v getent >/dev/null 2>&1; then
         local looked_up
-        looked_up="$(getent hosts "$server" 2>/dev/null | awk '{print $1}' | head -n1)"
+        looked_up="$(getent hosts "$server" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
         [[ -n "$looked_up" ]] && resolved_ip="$looked_up"
       fi
       if [[ -n "${probed[$resolved_ip]:-}" ]]; then
-        log_info "NFS server ${server} is also a discovered k8s node - already probed above, skipping duplicate SSH."
+        log_info "NFS server ${server} was already probed (either it's also a k8s node, or another export path on the same server was already checked) - skipping duplicate SSH."
         continue
       fi
       probed["$resolved_ip"]=1

@@ -22,6 +22,13 @@ SSH_USER="root"
 # ssh-agent / identity file.
 SSH_KEY=""
 
+# DNS domain to append to each node's Kubernetes name (e.g. "example.com"
+# tries "<node-name>.example.com" first) before falling back to the node's
+# InternalIP, then to an SSH jump through the supplied entry point. Useful
+# when node InternalIPs are private/unroutable from wherever this script
+# runs but each node also has a resolvable DNS name.
+SSH_DOMAIN=""
+
 # Sampling window for vmstat / mpstat / iostat / nfsiostat. Kept short on
 # purpose to minimise observation overhead on a production system - do not
 # raise these to "benchmark" durations.
