@@ -1,0 +1,793 @@
+#!/usr/bin/env bash
+#
+# Name:         dxo2_infra_eval.sh
+#
+# Description:  Point-in-time, READ-ONLY infrastructure evaluation for a
+#               DX Operational Observability (DX O2) on-prem Kubernetes
+#               cluster running on a VMware/ESX cluster. It auto-discovers
+#               the cluster nodes via kubectl, then collects CPU, memory,
+#               disk usage, disk I/O and NFS I/O data so the operator can
+#               judge whether the current hardware footprint has headroom
+#               to absorb additional monitored agents over time.
+#
+# Usage:        ./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> [options]
+#               ./dxo2_infra_eval.sh --help
+#
+# Safety:       This script is READ-ONLY by design and is safe to run
+#               against a live production cluster:
+#                 - No synthetic benchmark is ever run (no fio, dd, iperf,
+#                   the DX O2 installer's dxi-fio-* NFS load test, etc.)
+#                 - No Pod / DaemonSet / Job is ever deployed on the cluster
+#                   ("kubectl debug node" is intentionally NOT used).
+#                 - No package is ever installed and no configuration file
+#                   is ever written on any node.
+#                 - Every remote command is a standard, low-overhead OS
+#                   monitoring utility (uptime, free, df, vmstat, mpstat,
+#                   iostat, nfsiostat, journalctl -k) sampled a handful of
+#                   times over a couple of seconds.
+#
+# Requires:     bash 4+, kubectl (configured against the target cluster).
+#               Optional: ssh (key-based access to nodes - the script
+#               degrades to kubectl-only data without it). See the binary
+#               checks below for what to install where if something is
+#               missing; this script never installs anything on its own.
+#
+# Context:      See the accompanying README.md and the DXO2-*.md notes in
+#               this directory for the environment this was built against.
+#               A prior "Lessons Learned" note explicitly flags that this
+#               platform running on VMware/ESX can behave abnormally under
+#               sustained load ("legs in bitumen") - this is why CPU steal
+#               time and kernel hung-task/OOM log lines are collected
+#               explicitly, on top of the usual CPU/Mem/Disk/NFS figures.
+#
+# References:
+#   - DX O2 SaaS agents:  https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-apm-agents/SaaS.html
+#   - DX O2 on-prem 26.1: https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1.html
+#   - Shell style guide:  https://learn.openwaterfoundation.org/owf-learn-linux-shell/best-practices/best-practices/
+#
+# Exit codes:   0 success, 1 usage/prerequisite error, 2 cluster unreachable
+#
+set -euo pipefail
+IFS=$'\n\t'
+
+# ---------------------------------------------------------------------------
+# Constants & defaults (overridable by config file, then by CLI options)
+# ---------------------------------------------------------------------------
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
+readonly RUN_TS="$(date +%Y%m%d_%H%M%S)"
+
+SSH_USER="root"
+SSH_KEY=""
+SAMPLE_SECONDS=2
+SAMPLE_COUNT=3
+SKIP_SSH=0
+KUBECONFIG_ARG=""
+NODE_FILTER=""
+OUTPUT_BASE_DIR="${SCRIPT_DIR}/dxo2_infra_eval_reports"
+CONFIG_FILE="${SCRIPT_DIR}/dxo2_infra_eval.conf"
+
+# Thresholds used only to colour the summary output - they never change
+# what is collected or how invasive the collection is.
+CPU_WARN_PCT=75
+CPU_CRIT_PCT=90
+MEM_WARN_PCT=80
+MEM_CRIT_PCT=92
+DISK_WARN_PCT=80
+DISK_CRIT_PCT=90
+STEAL_WARN_PCT=2
+STEAL_CRIT_PCT=5
+NFS_RTT_WARN_MS=10
+NFS_RTT_CRIT_MS=50
+
+# Reference baseline from the DX O2 26.1 sizing guide ("Small installation"
+# profile observed in DXO2-ONPREM-DEPLOYMENT.md). Override in the config
+# file to match the profile actually deployed in your environment.
+BASELINE_RECOMMENDED_CPU=51
+BASELINE_RECOMMENDED_MEM_GB=291
+BASELINE_RECOMMENDED_PODS=180
+
+# ---------------------------------------------------------------------------
+# Logging helpers
+# ---------------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_RED=$'\033[0;31m'; C_YEL=$'\033[0;33m'; C_GRN=$'\033[0;32m'; C_BLU=$'\033[0;34m'; C_RST=$'\033[0m'
+else
+  C_RED=""; C_YEL=""; C_GRN=""; C_BLU=""; C_RST=""
+fi
+
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+
+log_info() {
+  printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$*"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[INFO] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+log_ok() {
+  printf '%s[ OK ]%s %s - %s\n' "$C_GRN" "$C_RST" "$(ts)" "$*"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ OK ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+log_warn() {
+  printf '%s[WARN]%s %s - %s\n' "$C_YEL" "$C_RST" "$(ts)" "$*" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[WARN] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+log_err() {
+  printf '%s[ERR ]%s %s - %s\n' "$C_RED" "$C_RST" "$(ts)" "$*" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ERR ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+print_usage() {
+  cat <<EOF
+Usage: ${SCRIPT_NAME} <api-server-or-bastion-fqdn-or-ip> [options]
+
+Required:
+  <api-server-or-bastion-fqdn-or-ip>
+        Entry point of the DX O2 cluster: the Kubernetes API endpoint, the
+        HA VIP, or the bastion host. No IP address is hard-coded anywhere
+        in this script - you must supply the value for your environment.
+        It is used to (a) sanity-check that your kubeconfig actually points
+        at this cluster, and (b) as an SSH jump-host fallback if a node is
+        not directly reachable from where you run this script.
+
+Options:
+  -k, --kubeconfig <path>   kubeconfig file to use (default: \$KUBECONFIG or ~/.kube/config)
+  -u, --ssh-user <user>     SSH user for node-level metrics (default: ${SSH_USER})
+  -i, --ssh-key <path>      SSH private key to use (default: ssh-agent / default identity)
+  -n, --nodes <list>        Comma separated list of node names to limit the scan to
+      --skip-ssh            Do not attempt SSH; collect kubectl-derived metrics only
+  -o, --output-dir <path>   Directory to write reports to (default: ${OUTPUT_BASE_DIR})
+  -c, --config <path>       Config file to source (default: ${CONFIG_FILE})
+  -h, --help                Show this help and exit
+
+Safety: this tool is READ-ONLY. It never runs a synthetic benchmark, never
+deploys a Pod/DaemonSet, never installs software and never writes to a
+node's disk. It only samples standard OS monitoring commands for a few
+seconds per node to evaluate current CPU / memory / disk / NFS I/O load.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Prerequisite / binary checks
+#
+# This script deliberately never installs anything. If a REQUIRED binary is
+# missing we stop and tell the admin exactly what to install. If an OPTIONAL
+# binary is missing we skip the metric it feeds and say so in the report,
+# without failing the whole run.
+# ---------------------------------------------------------------------------
+require_cmd() {
+  local cmd="$1" hint="$2"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    log_err "Required command '${cmd}' was not found on this host (where ${SCRIPT_NAME} is running)."
+    log_err "  -> Ask the administrator of this host to install it. Hint: ${hint}"
+    return 1
+  fi
+  return 0
+}
+
+check_prerequisites() {
+  local missing=0
+  require_cmd kubectl "install the kubectl CLI matching your cluster version (see https://kubernetes.io/docs/tasks/tools/)" || missing=1
+
+  if [[ "$SKIP_SSH" -eq 0 ]]; then
+    if ! command -v ssh >/dev/null 2>&1; then
+      log_warn "'ssh' was not found on this host. Falling back to kubectl-only metrics (equivalent to --skip-ssh)."
+      log_warn "  -> Install the openssh-clients package on this host if node-level OS metrics are desired."
+      SKIP_SSH=1
+    fi
+  fi
+
+  if ! command -v getent >/dev/null 2>&1; then
+    log_warn "'getent' was not found; hostname-to-IP cross checks will be skipped (cosmetic only)."
+  fi
+
+  if [[ "$missing" -eq 1 ]]; then
+    log_err "Missing mandatory prerequisites on the machine running this script. Aborting."
+    exit 1
+  fi
+}
+
+# Binaries probed *on each remote node* are optional and checked remotely,
+# inside build_remote_probe() below - never assumed present, never installed.
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+if [[ $# -lt 1 ]]; then
+  print_usage
+  exit 1
+fi
+
+# Pre-scan for a custom --config/-c path so it can be sourced before the
+# main parsing loop applies any explicit CLI overrides on top of it.
+for ((i = 1; i <= $#; i++)); do
+  arg="${!i}"
+  if [[ "$arg" == "-c" || "$arg" == "--config" ]]; then
+    next=$((i + 1))
+    if [[ $next -le $# ]]; then
+      CONFIG_FILE="${!next}"
+    fi
+  fi
+done
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+  log_info "Loaded configuration overrides from ${CONFIG_FILE}"
+else
+  log_info "No config file found at ${CONFIG_FILE} - using built-in defaults (see --help)."
+fi
+
+ENTRY_HOST=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) print_usage; exit 0 ;;
+    -k|--kubeconfig) KUBECONFIG_ARG="${2:-}"; shift 2 ;;
+    -u|--ssh-user) SSH_USER="${2:-}"; shift 2 ;;
+    -i|--ssh-key) SSH_KEY="${2:-}"; shift 2 ;;
+    -n|--nodes) NODE_FILTER="${2:-}"; shift 2 ;;
+    --skip-ssh) SKIP_SSH=1; shift ;;
+    -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
+    -c|--config) shift 2 ;; # already handled above
+    -*)
+      log_err "Unknown option: $1"
+      print_usage
+      exit 1
+      ;;
+    *)
+      if [[ -z "$ENTRY_HOST" ]]; then
+        ENTRY_HOST="$1"
+        shift
+      else
+        log_err "Unexpected extra argument: $1"
+        print_usage
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+if [[ -z "$ENTRY_HOST" ]]; then
+  log_err "Missing required argument: <api-server-or-bastion-fqdn-or-ip>"
+  print_usage
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Report / output locations
+# ---------------------------------------------------------------------------
+REPORT_DIR="${OUTPUT_BASE_DIR}/${RUN_TS}"
+RAW_DIR="${REPORT_DIR}/raw"
+mkdir -p "$RAW_DIR"
+LOG_FILE="${REPORT_DIR}/run.log"
+SUMMARY_FILE="${REPORT_DIR}/summary.txt"
+CSV_FILE="${REPORT_DIR}/nodes.csv"
+: >"$LOG_FILE"
+: >"$SUMMARY_FILE"
+printf 'node,role,cpu_cap_cores,mem_cap_gb,kubectl_cpu_pct,kubectl_mem_pct,load_avg,os_mem_used_pct,disk_max_used_pct,iostat_max_util_pct,cpu_steal_pct,nfs_avg_rtt_ms,hung_task_events,oom_events,ssh_mode\n' >"$CSV_FILE"
+
+report() {
+  printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# kubectl wrapper
+# ---------------------------------------------------------------------------
+kube() {
+  if [[ -n "$KUBECONFIG_ARG" ]]; then
+    kubectl --kubeconfig "$KUBECONFIG_ARG" "$@"
+  else
+    kubectl "$@"
+  fi
+}
+
+verify_cluster_reachable() {
+  log_info "Verifying kubectl connectivity to the cluster..."
+  if ! kube get nodes >/dev/null 2>&1; then
+    log_err "Unable to reach the Kubernetes API using the current kubeconfig."
+    log_err "  -> Check network connectivity to ${ENTRY_HOST} and that kubectl/--kubeconfig points at the right cluster."
+    exit 2
+  fi
+  log_ok "Kubernetes API is reachable."
+
+  if command -v getent >/dev/null 2>&1; then
+    local api_server ip1 ip2
+    api_server="$(kube config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
+    api_server="${api_server#https://}"; api_server="${api_server#http://}"; api_server="${api_server%%:*}"
+    if [[ -n "$api_server" ]]; then
+      ip1="$(getent hosts "$api_server" 2>/dev/null | awk '{print $1}' | head -n1)"
+      ip2="$(getent hosts "$ENTRY_HOST" 2>/dev/null | awk '{print $1}' | head -n1)"
+      if [[ -n "$ip1" && -n "$ip2" && "$ip1" != "$ip2" ]]; then
+        log_warn "kubeconfig API server (${api_server} -> ${ip1}) resolves differently than the supplied entry point (${ENTRY_HOST} -> ${ip2})."
+        log_warn "  -> Continuing anyway, but double-check you targeted the intended cluster."
+      fi
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Node discovery (kubectl only - no static IPs)
+# ---------------------------------------------------------------------------
+declare -a NODE_NAMES=()
+declare -a NODE_IPS=()
+declare -a NODE_ROLES=()
+declare -a NODE_CPU_CAP=()
+declare -a NODE_MEM_CAP=()
+declare -a NODE_CPU_ALLOC=()
+declare -a NODE_MEM_ALLOC=()
+
+discover_nodes() {
+  log_info "Auto-discovering cluster nodes via kubectl..."
+  local name ip cpu_cap mem_cap cpu_alloc mem_alloc role
+
+  while IFS='|' read -r name ip cpu_cap mem_cap cpu_alloc mem_alloc; do
+    [[ -z "$name" ]] && continue
+    if [[ -n "$NODE_FILTER" ]] && [[ ",${NODE_FILTER}," != *",${name},"* ]]; then
+      continue
+    fi
+
+    role="worker"
+    if kube get node "$name" -o jsonpath='{.metadata.labels}' 2>/dev/null | grep -q 'node-role.kubernetes.io/control-plane'; then
+      role="control-plane"
+    fi
+
+    NODE_NAMES+=("$name")
+    NODE_IPS+=("$ip")
+    NODE_ROLES+=("$role")
+    NODE_CPU_CAP+=("$cpu_cap")
+    NODE_MEM_CAP+=("$mem_cap")
+    NODE_CPU_ALLOC+=("$cpu_alloc")
+    NODE_MEM_ALLOC+=("$mem_alloc")
+  done < <(kube get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.addresses[?(@.type=="InternalIP")].address}{"|"}{.status.capacity.cpu}{"|"}{.status.capacity.memory}{"|"}{.status.allocatable.cpu}{"|"}{.status.allocatable.memory}{"\n"}{end}')
+
+  if [[ "${#NODE_NAMES[@]}" -eq 0 ]]; then
+    log_err "No nodes discovered via kubectl (check --nodes filter if used). Aborting."
+    exit 2
+  fi
+  log_ok "Discovered ${#NODE_NAMES[@]} node(s): ${NODE_NAMES[*]}"
+}
+
+# ---------------------------------------------------------------------------
+# NFS backend discovery (from PersistentVolumes - no static IPs)
+# ---------------------------------------------------------------------------
+declare -a NFS_TARGETS=()
+
+discover_nfs_targets() {
+  log_info "Auto-discovering NFS backends referenced by PersistentVolumes..."
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && NFS_TARGETS+=("$line")
+  done < <(kube get pv -o jsonpath='{range .items[*]}{.spec.nfs.server}{" "}{.spec.nfs.path}{"\n"}{end}' 2>/dev/null | awk 'NF' | sort -u)
+
+  if [[ "${#NFS_TARGETS[@]}" -eq 0 ]]; then
+    log_warn "No NFS-backed PersistentVolumes found via kubectl. NFS I/O will only be reported from mounts already present on each probed host."
+  else
+    log_ok "NFS backend(s) in use: ${NFS_TARGETS[*]}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# kubectl top (metrics-server) - cluster-level live utilization
+# ---------------------------------------------------------------------------
+CLUSTER_TOP_NODES=""
+CLUSTER_TOP_PODS=""
+declare -A KTOP_CPU_PCT=()
+declare -A KTOP_MEM_PCT=()
+
+collect_cluster_top() {
+  log_info "Collecting live cluster utilization via 'kubectl top' (requires metrics-server)..."
+  if kube top nodes >/dev/null 2>&1; then
+    CLUSTER_TOP_NODES="$(kube top nodes --no-headers 2>/dev/null || true)"
+    CLUSTER_TOP_PODS="$(kube top pods -A --no-headers 2>/dev/null | sort -t' ' -k4 -h -r | head -n 15 || true)"
+    local name cpu_cores cpu_pct mem_bytes mem_pct
+    while read -r name cpu_cores cpu_pct mem_bytes mem_pct; do
+      [[ -z "$name" ]] && continue
+      KTOP_CPU_PCT["$name"]="${cpu_pct%\%}"
+      KTOP_MEM_PCT["$name"]="${mem_pct%\%}"
+    done <<<"$CLUSTER_TOP_NODES"
+    log_ok "kubectl top data collected."
+  else
+    log_warn "metrics-server is not available (kubectl top failed). Skipping kubectl-top based figures."
+    log_warn "  -> This is informational only; it does not block node-level OS metrics collection."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Unit conversion helpers (Kubernetes quantity strings -> plain numbers)
+# ---------------------------------------------------------------------------
+to_millicores() {
+  local v="$1"
+  if [[ "$v" == *m ]]; then
+    printf '%s' "${v%m}"
+  else
+    printf '%s' "$(( ${v%%.*} * 1000 ))"
+  fi
+}
+
+to_mib() {
+  local v="$1"
+  case "$v" in
+    *Ki) printf '%s' "$(( ${v%Ki} / 1024 ))" ;;
+    *Mi) printf '%s' "${v%Mi}" ;;
+    *Gi) printf '%s' "$(( ${v%Gi} * 1024 ))" ;;
+    *)   printf '%s' "$v" ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# SSH plumbing
+#
+# Connections are multiplexed via ControlMaster/ControlPersist so that the
+# many small probes issued below re-use a single TCP/SSH session per host
+# instead of opening a new one every time - this keeps the observation
+# overhead on the target hosts as low as possible.
+# ---------------------------------------------------------------------------
+SSH_CONTROL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dxo2_infra_eval_ssh.XXXXXX")"
+cleanup_ssh_control() { rm -rf "$SSH_CONTROL_DIR" 2>/dev/null || true; }
+trap cleanup_ssh_control EXIT
+
+SSH_OPTS=(
+  -o BatchMode=yes
+  -o ConnectTimeout=5
+  -o StrictHostKeyChecking=accept-new
+  -o LogLevel=ERROR
+  -o ControlMaster=auto
+  -o "ControlPath=${SSH_CONTROL_DIR}/%r@%h:%p"
+  -o ControlPersist=120
+)
+
+declare -A NODE_SSH_MODE=() # direct | jump | none
+
+_ssh_direct() {
+  local host="$1"; shift
+  local -a cmd=(ssh "${SSH_OPTS[@]}")
+  [[ -n "$SSH_KEY" ]] && cmd+=(-i "$SSH_KEY")
+  cmd+=("${SSH_USER}@${host}")
+  "${cmd[@]}" "$@"
+}
+
+_ssh_jump() {
+  local host="$1"; shift
+  local -a cmd=(ssh "${SSH_OPTS[@]}" -J "${SSH_USER}@${ENTRY_HOST}")
+  [[ -n "$SSH_KEY" ]] && cmd+=(-i "$SSH_KEY")
+  cmd+=("${SSH_USER}@${host}")
+  "${cmd[@]}" "$@"
+}
+
+detect_ssh_mode() {
+  local host="$1"
+  if [[ -n "${NODE_SSH_MODE[$host]:-}" ]]; then
+    return 0
+  fi
+  if _ssh_direct "$host" true >/dev/null 2>&1; then
+    NODE_SSH_MODE["$host"]="direct"
+  elif _ssh_jump "$host" true >/dev/null 2>&1; then
+    NODE_SSH_MODE["$host"]="jump"
+  else
+    NODE_SSH_MODE["$host"]="none"
+  fi
+}
+
+remote_exec() {
+  local host="$1"; shift
+  detect_ssh_mode "$host"
+  case "${NODE_SSH_MODE[$host]}" in
+    direct) _ssh_direct "$host" "$@" ;;
+    jump)   _ssh_jump "$host" "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Remote probe: a single SSH round-trip per host running only standard,
+# read-only OS utilities. Every tool is checked with `command -v` first; a
+# missing OPTIONAL tool is reported as such (never installed by this script).
+# ---------------------------------------------------------------------------
+build_remote_probe() {
+  local script
+  script="$(cat <<'REMOTE_SCRIPT'
+set -o pipefail
+echo "###HOST### $(hostname -f 2>/dev/null || hostname)"
+echo "###UPTIME### $(uptime 2>/dev/null)"
+echo "###NPROC### $(nproc 2>/dev/null)"
+
+echo "###FREE###"
+if command -v free >/dev/null 2>&1; then
+  free -m
+else
+  echo "MISSING: 'free' (procps/procps-ng package) - memory metrics unavailable on this host"
+fi
+
+echo "###DF###"
+if command -v df >/dev/null 2>&1; then
+  df -hT -x tmpfs -x devtmpfs -x squashfs 2>/dev/null || df -h
+else
+  echo "MISSING: 'df' (coreutils) - disk usage metrics unavailable on this host"
+fi
+
+echo "###VMSTAT###"
+if command -v vmstat >/dev/null 2>&1; then
+  vmstat __SAMPLE_SECONDS__ __SAMPLE_COUNT__
+else
+  echo "MISSING: 'vmstat' (procps/procps-ng package) - load/CPU-steal metrics unavailable on this host"
+fi
+
+echo "###MPSTAT###"
+if command -v mpstat >/dev/null 2>&1; then
+  mpstat __SAMPLE_SECONDS__ __SAMPLE_COUNT__
+else
+  echo "MISSING: 'mpstat' (sysstat package) - ask the node admin to install sysstat for per-CPU detail"
+fi
+
+echo "###IOSTAT###"
+if command -v iostat >/dev/null 2>&1; then
+  iostat -xz __SAMPLE_SECONDS__ __SAMPLE_COUNT__
+else
+  echo "MISSING: 'iostat' (sysstat package) - ask the node admin to install sysstat for disk I/O metrics"
+fi
+
+echo "###NFSMOUNTS###"
+if command -v mount >/dev/null 2>&1; then
+  mount -t nfs,nfs4 2>/dev/null
+else
+  echo "MISSING: 'mount' - NFS mount listing unavailable on this host"
+fi
+
+echo "###NFSIOSTAT###"
+if command -v nfsiostat >/dev/null 2>&1; then
+  nfsiostat __SAMPLE_SECONDS__ __SAMPLE_COUNT__
+else
+  echo "MISSING: 'nfsiostat' (nfs-utils package) - ask the node admin to install nfs-utils for NFS I/O metrics"
+fi
+
+echo "###NFSSTAT_SERVER###"
+if command -v nfsstat >/dev/null 2>&1; then
+  nfsstat -s 2>/dev/null || echo "'nfsstat -s' returned no data (host is likely not an NFS server)"
+else
+  echo "MISSING: 'nfsstat' (nfs-utils package)"
+fi
+
+echo "###HUNGTASK###"
+if command -v journalctl >/dev/null 2>&1; then
+  journalctl -k --since "-2 hour" 2>/dev/null | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10
+elif command -v dmesg >/dev/null 2>&1; then
+  dmesg 2>/dev/null | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10
+else
+  echo "MISSING: 'journalctl' and 'dmesg' - kernel stall detection unavailable on this host"
+fi
+
+echo "###OOM###"
+if command -v journalctl >/dev/null 2>&1; then
+  journalctl -k --since "-2 hour" 2>/dev/null | grep -i 'oom-kill' | tail -n 10
+elif command -v dmesg >/dev/null 2>&1; then
+  dmesg 2>/dev/null | grep -i 'oom-kill' | tail -n 10
+else
+  echo "MISSING: 'journalctl' and 'dmesg' - OOM detection unavailable on this host"
+fi
+
+echo "###END###"
+REMOTE_SCRIPT
+)"
+  script="${script//__SAMPLE_SECONDS__/${SAMPLE_SECONDS}}"
+  script="${script//__SAMPLE_COUNT__/${SAMPLE_COUNT}}"
+  printf '%s' "$script"
+}
+
+# Extracts the lines belonging to a "###MARKER###" section from raw probe output.
+parse_section() {
+  local raw="$1" marker="$2"
+  awk -v m="###${marker}###" '
+    $0 ~ "^" m "([[:space:]]|$)" { grab=1; sub("^" m "[[:space:]]*", ""); if (length($0)) print; next }
+    /^###[A-Z_]+###/ { grab=0 }
+    grab { print }
+  ' <<<"$raw"
+}
+
+# ---------------------------------------------------------------------------
+# Threshold colouring for the console summary table
+# ---------------------------------------------------------------------------
+colourize_pct() {
+  local val="$1" warn="$2" crit="$3"
+  if [[ ! "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    printf 'NA'
+    return
+  fi
+  if awk -v v="$val" -v c="$crit" 'BEGIN{exit !(v>=c)}'; then
+    printf '%s%s%%%s' "$C_RED" "$val" "$C_RST"
+  elif awk -v v="$val" -v w="$warn" 'BEGIN{exit !(v>=w)}'; then
+    printf '%s%s%%%s' "$C_YEL" "$val" "$C_RST"
+  else
+    printf '%s%s%%%s' "$C_GRN" "$val" "$C_RST"
+  fi
+}
+
+write_csv_row() {
+  printf '%s\n' "$*" >>"$CSV_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# Per-host metrics collection (used for both k8s nodes and NFS storage hosts)
+# ---------------------------------------------------------------------------
+collect_host_metrics() {
+  local name="$1" ip="$2" role="$3"
+  local cpu_cap="${4:-NA}" mem_cap_gb="${5:-NA}"
+  local ssh_mode="none" raw=""
+
+  if [[ "$SKIP_SSH" -eq 0 ]]; then
+    detect_ssh_mode "$ip"
+    ssh_mode="${NODE_SSH_MODE[$ip]}"
+  fi
+
+  if [[ "$SKIP_SSH" -eq 1 || "$ssh_mode" == "none" ]]; then
+    log_warn "Host ${name} (${ip}): SSH not available - recording kubectl-derived metrics only."
+    printf 'SSH not attempted or not reachable for %s (%s)\n' "$name" "$ip" >"${RAW_DIR}/${name}.log"
+    write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},NA,NA,NA,NA,NA,NA,NA,NA,unreachable"
+    report "  ${name} (${role}): SSH unavailable - kubectl-only. cpu=${KTOP_CPU_PCT[$name]:-NA}% mem=${KTOP_MEM_PCT[$name]:-NA}%"
+    return
+  fi
+
+  log_info "Host ${name} (${ip}): collecting OS-level metrics via SSH (${ssh_mode})..."
+  if ! raw="$(remote_exec "$ip" bash -c "$(build_remote_probe)" 2>&1)"; then
+    log_warn "Host ${name} (${ip}): remote probe command failed - raw output (if any) saved for review."
+  fi
+  printf '%s\n' "$raw" >"${RAW_DIR}/${name}.log"
+
+  local loadavg mem_total mem_avail mem_used_pct disk_max_pct steal_pct nfs_rtt hung_n oom_n iostat_max_util
+
+  loadavg="$(parse_section "$raw" UPTIME | awk -F'load average:' '{print $2}' | sed 's/^ *//')"
+  [[ -z "$loadavg" ]] && loadavg="NA"
+
+  mem_total="$(parse_section "$raw" FREE | awk '/^Mem:/{print $2}')"
+  mem_avail="$(parse_section "$raw" FREE | awk '/^Mem:/{print $NF}')"
+  if [[ -n "$mem_total" && -n "$mem_avail" && "$mem_total" =~ ^[0-9]+$ && "$mem_total" -gt 0 ]]; then
+    mem_used_pct=$(( (mem_total - mem_avail) * 100 / mem_total ))
+  else
+    mem_used_pct="NA"
+  fi
+
+  disk_max_pct="$(parse_section "$raw" DF | awk 'NR>1 {gsub("%","",$6); if ($6+0>m) m=$6+0} END{if (m=="") print "NA"; else print m+0}')"
+  [[ -z "$disk_max_pct" ]] && disk_max_pct="NA"
+
+  steal_pct="$(parse_section "$raw" VMSTAT | awk '$1 ~ /^[0-9]+$/ && NF>=17 {st=$NF} END{if (st=="") print "NA"; else print st+0}')"
+  [[ -z "$steal_pct" ]] && steal_pct="NA"
+
+  iostat_max_util="$(parse_section "$raw" IOSTAT | awk '$1 ~ /^(sd|nvme|vd|xvd|dm-)/ {u=$NF; if (u+0>m) m=u+0} END{if (m=="") print "NA"; else print m+0}')"
+  [[ -z "$iostat_max_util" ]] && iostat_max_util="NA"
+
+  nfs_rtt="$(parse_section "$raw" NFSIOSTAT | grep -Eo '[0-9.]+$' | sort -n | tail -1)"
+  [[ -z "$nfs_rtt" ]] && nfs_rtt="NA"
+
+  hung_n="$(parse_section "$raw" HUNGTASK | grep -vc '^MISSING:' || true)"
+  oom_n="$(parse_section "$raw" OOM | grep -vc '^MISSING:' || true)"
+
+  write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg// /_},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},${ssh_mode}"
+
+  report "  ${name} (${role}) load_avg=${loadavg} mem=$(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk_max=$(colourize_pct "$disk_max_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT") io_util_max=$(colourize_pct "$iostat_max_util" 70 90) cpu_steal=$(colourize_pct "$steal_pct" "$STEAL_WARN_PCT" "$STEAL_CRIT_PCT") nfs_rtt=${nfs_rtt}ms hung_task_lines=${hung_n} oom_lines=${oom_n}"
+
+  if [[ "$steal_pct" != "NA" ]] && awk -v v="$steal_pct" -v w="$STEAL_WARN_PCT" 'BEGIN{exit !(v>=w)}'; then
+    log_warn "Host ${name}: CPU steal time is ${steal_pct}% - this is the classic sign of ESX/hypervisor contention flagged in DXO2-LESSONS-LEARNED.md ('legs in bitumen' under load)."
+  fi
+  if [[ "$hung_n" -gt 0 ]]; then
+    log_warn "Host ${name}: ${hung_n} kernel hung-task / NFS-not-responding log line(s) in the last 2 hours - see ${RAW_DIR}/${name}.log"
+  fi
+  if [[ "$oom_n" -gt 0 ]]; then
+    log_warn "Host ${name}: ${oom_n} OOM-killer event(s) in the last 2 hours - see ${RAW_DIR}/${name}.log"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Cluster-wide aggregate totals
+# ---------------------------------------------------------------------------
+TOTAL_ALLOC_CPU_M=0
+TOTAL_ALLOC_MEM_MI=0
+TOTAL_USED_CPU_M=0
+TOTAL_USED_MEM_MI=0
+
+compute_cluster_totals() {
+  local i
+  for i in "${!NODE_NAMES[@]}"; do
+    TOTAL_ALLOC_CPU_M=$(( TOTAL_ALLOC_CPU_M + $(to_millicores "${NODE_CPU_ALLOC[$i]}") ))
+    TOTAL_ALLOC_MEM_MI=$(( TOTAL_ALLOC_MEM_MI + $(to_mib "${NODE_MEM_ALLOC[$i]}") ))
+  done
+
+  if [[ -n "$CLUSTER_TOP_NODES" ]]; then
+    local _name cpu_cores _cpu_pct mem_bytes _mem_pct
+    while read -r _name cpu_cores _cpu_pct mem_bytes _mem_pct; do
+      [[ -z "$_name" ]] && continue
+      TOTAL_USED_CPU_M=$(( TOTAL_USED_CPU_M + $(to_millicores "$cpu_cores") ))
+      TOTAL_USED_MEM_MI=$(( TOTAL_USED_MEM_MI + $(to_mib "$mem_bytes") ))
+    done <<<"$CLUSTER_TOP_NODES"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+  report "======================================================================"
+  report " DX O2 Infrastructure Evaluation - ${RUN_TS}"
+  report " Entry point supplied      : ${ENTRY_HOST}"
+  report " SSH node-level collection : $([[ $SKIP_SSH -eq 1 ]] && echo "disabled (--skip-ssh)" || echo "enabled (user: ${SSH_USER})")"
+  report " Report directory          : ${REPORT_DIR}"
+  report "======================================================================"
+
+  check_prerequisites
+  verify_cluster_reachable
+  discover_nodes
+  discover_nfs_targets
+  collect_cluster_top
+  compute_cluster_totals
+
+  report ""
+  report "--- Cluster capacity vs. current usage -------------------------------"
+  local cpu_used_pct mem_used_pct
+  cpu_used_pct="$(awk -v a="$TOTAL_USED_CPU_M" -v b="$TOTAL_ALLOC_CPU_M" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
+  mem_used_pct="$(awk -v a="$TOTAL_USED_MEM_MI" -v b="$TOTAL_ALLOC_MEM_MI" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
+  report "  Allocatable CPU   : $(( TOTAL_ALLOC_CPU_M / 1000 )) cores  (recommended baseline: ${BASELINE_RECOMMENDED_CPU} cores)"
+  report "  Allocatable Memory: $(( TOTAL_ALLOC_MEM_MI / 1024 )) GiB  (recommended baseline: ${BASELINE_RECOMMENDED_MEM_GB} GB)"
+  report "  Currently used CPU: $(( TOTAL_USED_CPU_M / 1000 )) cores ($(colourize_pct "$cpu_used_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") of allocatable)"
+  report "  Currently used Mem: $(( TOTAL_USED_MEM_MI / 1024 )) GiB ($(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") of allocatable)"
+  report "  Headroom above the DX O2 recommended baseline: $(( TOTAL_ALLOC_CPU_M/1000 - BASELINE_RECOMMENDED_CPU )) CPU cores, $(( TOTAL_ALLOC_MEM_MI/1024 - BASELINE_RECOMMENDED_MEM_GB )) GB RAM."
+  report "  (Adjust BASELINE_RECOMMENDED_* in the config file to match the sizing profile - small/medium/large - actually deployed; see the DX O2 26.1 sizing guide.)"
+
+  if [[ -n "$CLUSTER_TOP_PODS" ]]; then
+    report ""
+    report "--- Top pods by CPU/memory (kubectl top pods -A) ----------------------"
+    printf '%s\n' "$CLUSTER_TOP_PODS" | while read -r line; do report "  ${line}"; done
+  fi
+
+  report ""
+  report "--- Per-node OS-level metrics ------------------------------------------"
+  local i
+  for i in "${!NODE_NAMES[@]}"; do
+    collect_host_metrics "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_ROLES[$i]}" \
+      "${NODE_CPU_CAP[$i]}" "$(( $(to_mib "${NODE_MEM_CAP[$i]}") / 1024 ))"
+  done
+
+  if [[ "${#NFS_TARGETS[@]}" -gt 0 ]]; then
+    report ""
+    report "--- Dedicated NFS storage host(s) ---------------------------------------"
+    declare -A probed=()
+    for i in "${!NODE_IPS[@]}"; do probed["${NODE_IPS[$i]}"]=1; done
+
+    local target server resolved_ip
+    for target in "${NFS_TARGETS[@]}"; do
+      server="${target%% *}"
+      resolved_ip="$server"
+      if command -v getent >/dev/null 2>&1; then
+        local looked_up
+        looked_up="$(getent hosts "$server" 2>/dev/null | awk '{print $1}' | head -n1)"
+        [[ -n "$looked_up" ]] && resolved_ip="$looked_up"
+      fi
+      if [[ -n "${probed[$resolved_ip]:-}" ]]; then
+        log_info "NFS server ${server} is also a discovered k8s node - already probed above, skipping duplicate SSH."
+        continue
+      fi
+      probed["$resolved_ip"]=1
+      collect_host_metrics "nfs-${server}" "$server" "nfs-storage" "NA" "NA"
+    done
+  fi
+
+  report ""
+  report "--- Notes ---------------------------------------------------------------"
+  report "  * This is a single point-in-time snapshot. Re-run periodically (e.g. via"
+  report "    an operator-scheduled cron job) and compare nodes.csv over time to see"
+  report "    the trend as more agents are onboarded - a single run cannot predict"
+  report "    future headroom by itself."
+  report "  * CPU steal time and kernel hung-task/OOM log lines are called out"
+  report "    explicitly because DXO2-LESSONS-LEARNED.md records that this platform"
+  report "    on a VMware/ESX cluster can behave abnormally under sustained load."
+  report "    Non-zero steal time or repeated hung-task lines are early warning"
+  report "    signs worth escalating to the VMware/infrastructure team."
+  report "  * Full raw command output per host is kept under: ${RAW_DIR}"
+  report "  * Structured per-node data for trending/spreadsheets: ${CSV_FILE}"
+  report "======================================================================"
+
+  log_ok "Done. Summary: ${SUMMARY_FILE}"
+}
+
+main "$@"
