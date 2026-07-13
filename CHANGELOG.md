@@ -25,3 +25,12 @@ existing colourized `summary.txt`, since the latter embeds raw ANSI escape
 codes that display as garbage in plain-text viewers (e.g. Notepad on
 Windows). `summary.md` has no colour codes and renders the same content as
 proper Markdown tables/code blocks.
+
+2026-07-13 @ 16:30 - Added an ASCII "cluster node map": one fixed-width box
+per host (built from the already-collected `nodes.csv` data) with CPU/Mem/
+Disk usage bars, CPU steal% and SSH reachability, several per row, coloured
+with the same warn/crit thresholds used elsewhere. Plain 7-bit ASCII on
+purpose (no Unicode box-drawing) so it can't be misaligned by locale/font;
+included in the console/`summary.txt` output with colour, and in
+`summary.md` as a colour-stripped fenced code block. Refactored
+`colourize_pct()` to share a new `colour_for()` helper with the map.

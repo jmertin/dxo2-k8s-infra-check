@@ -79,6 +79,7 @@ STEAL_WARN_PCT=2
 STEAL_CRIT_PCT=5
 NFS_RTT_WARN_MS=10
 NFS_RTT_CRIT_MS=50
+NODE_MAP_CARDS_PER_ROW=3
 
 # Reference baseline from the DX O2 26.1 sizing guide ("Small installation"
 # profile). Override in the config file to match the profile actually
@@ -658,23 +659,170 @@ parse_section() {
 # ---------------------------------------------------------------------------
 # Threshold colouring for the console summary table
 # ---------------------------------------------------------------------------
+
+# Returns just the ANSI colour code (or "" if val isn't numeric / no tty) for
+# a value against warn/crit thresholds - shared by colourize_pct() and the
+# ASCII node map below so the two never disagree on what counts as "hot".
+colour_for() {
+  local val="$1" warn="$2" crit="$3"
+  if [[ ! "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    printf ''
+    return
+  fi
+  if awk -v v="$val" -v c="$crit" 'BEGIN{exit !(v>=c)}'; then
+    printf '%s' "$C_RED"
+  elif awk -v v="$val" -v w="$warn" 'BEGIN{exit !(v>=w)}'; then
+    printf '%s' "$C_YEL"
+  else
+    printf '%s' "$C_GRN"
+  fi
+}
+
 colourize_pct() {
   local val="$1" warn="$2" crit="$3"
   if [[ ! "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     printf 'NA'
     return
   fi
-  if awk -v v="$val" -v c="$crit" 'BEGIN{exit !(v>=c)}'; then
-    printf '%s%s%%%s' "$C_RED" "$val" "$C_RST"
-  elif awk -v v="$val" -v w="$warn" 'BEGIN{exit !(v>=w)}'; then
-    printf '%s%s%%%s' "$C_YEL" "$val" "$C_RST"
-  else
-    printf '%s%s%%%s' "$C_GRN" "$val" "$C_RST"
-  fi
+  printf '%s%s%%%s' "$(colour_for "$val" "$warn" "$crit")" "$val" "$C_RST"
 }
 
 write_csv_row() {
   printf '%s\n' "$*" >>"$CSV_FILE"
+}
+
+# Strips ANSI colour escapes - used when embedding otherwise-colourized
+# text (like the node map) into summary.md, which must never contain them.
+strip_ansi() {
+  sed -E 's/\x1b\[[0-9;]*m//g'
+}
+
+# ---------------------------------------------------------------------------
+# ASCII node map - a quick-glance layout of every node/storage host as a
+# fixed-width box showing CPU/Mem/Disk usage bars, CPU steal% and SSH
+# reachability. Built from nodes.csv (already fully populated by the time
+# this runs) rather than threading extra state through collect_host_metrics.
+# Plain 7-bit ASCII on purpose (+, -, |, #) so column alignment can never be
+# thrown off by a non-UTF-8 locale or a font that renders box-drawing/block
+# characters at an unexpected width.
+# ---------------------------------------------------------------------------
+NODE_MAP_CARD_INNER=26   # characters between the box's left/right "|"
+NODE_MAP_BAR_WIDTH=12    # characters between the bar's "[" and "]"
+
+pad_right() {
+  local text="$1" width="$2"
+  if (( ${#text} > width )); then
+    printf '%s' "${text:0:$((width-1))}."
+  else
+    printf '%-*s' "$width" "$text"
+  fi
+}
+
+pad_center() {
+  local text="$1" width="$2" len left right
+  len=${#text}
+  if (( len >= width )); then
+    printf '%s' "${text:0:$width}"
+    return
+  fi
+  left=$(( (width - len) / 2 ))
+  right=$(( width - len - left ))
+  printf '%*s%s%*s' "$left" '' "$text" "$right" ''
+}
+
+# ascii_bar <pct-or-NA> <width> - "############----" style bar, or a
+# centered "n/a" when the value isn't a plain number.
+ascii_bar() {
+  local pct="$1" width="$2" filled empty
+  if [[ ! "$pct" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    pad_center 'n/a' "$width"
+    return
+  fi
+  filled="$(awk -v p="$pct" -v w="$width" 'BEGIN{f=int((p*w/100)+0.5); if(f>w)f=w; if(f<0)f=0; print f}')"
+  empty=$(( width - filled ))
+  printf '%s%s' "$(printf '%*s' "$filled" '' | tr ' ' '#')" "$(printf '%*s' "$empty" '' | tr ' ' '-')"
+}
+
+# fmt_pct4 <pct-or-NA> - fixed 4-character right-justified field, e.g.
+# "  9%", "100%", " n/a" - keeps every metric line exactly the same width.
+fmt_pct4() {
+  local v="$1"
+  if [[ "$v" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    awk -v x="$v" 'BEGIN{printf "%3.0f%%", x}'
+  else
+    printf ' n/a'
+  fi
+}
+
+# metric_line <label> <pct-or-NA> <warn> <crit> - one colourized, fixed
+# width "LABEL [####----] NN%" line sized to fit NODE_MAP_CARD_INNER exactly.
+metric_line() {
+  local label="$1" val="$2" warn="$3" crit="$4" line
+  line="$(printf ' %-5s [%s] %s' "$label" "$(ascii_bar "$val" "$NODE_MAP_BAR_WIDTH")" "$(fmt_pct4 "$val")")"
+  printf '%s%s%s' "$(colour_for "$val" "$warn" "$crit")" "$line" "$C_RST"
+}
+
+# render_node_card <name> <role> <cpu%> <mem%> <disk%> <steal%> <ssh_mode>
+#
+# Prints one fixed-height (7 lines), fixed-width box for a single host.
+render_node_card() {
+  local name="$1" role="$2" cpu_pct="$3" mem_pct="$4" disk_pct="$5" steal_pct="$6" ssh_mode="$7"
+  local w="$NODE_MAP_CARD_INNER" border title footer ssh_label ssh_colour steal_txt
+
+  case "$ssh_mode" in
+    direct-fqdn|direct-ip) ssh_label="ssh:ok"; ssh_colour="$C_GRN" ;;
+    jump)                  ssh_label="ssh:jump"; ssh_colour="$C_GRN" ;;
+    *)                     ssh_label="ssh:n/a"; ssh_colour="$C_YEL" ;;
+  esac
+  steal_txt="steal:$(fmt_pct4 "$steal_pct" | sed 's/^ *//')"
+
+  border="+$(printf '%*s' "$w" '' | tr ' ' '-')+"
+  title="| $(pad_right "${name} (${role})" $((w-1)))|"
+  footer="| $(colour_for "$steal_pct" "$STEAL_WARN_PCT" "$STEAL_CRIT_PCT")$(pad_right "$steal_txt" 12)${C_RST}${ssh_colour}$(pad_right "$ssh_label" $((w-13)))${C_RST}|"
+
+  printf '%s\n' "$border"
+  printf '%s\n' "$title"
+  printf '|%s|\n' "$(metric_line 'CPU' "$cpu_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT")"
+  printf '|%s|\n' "$(metric_line 'MEM' "$mem_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT")"
+  printf '|%s|\n' "$(metric_line 'DISK' "$disk_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT")"
+  printf '%s\n' "$footer"
+  printf '%s\n' "$border"
+}
+
+# render_ascii_node_map <csv_file> - reads nodes.csv and prints all host
+# cards, N per row (NODE_MAP_CARDS_PER_ROW), side by side.
+render_ascii_node_map() {
+  local csv="$1" per_row="${NODE_MAP_CARDS_PER_ROW:-3}"
+  local -a card_text=()
+  local line name role cpu mem disk steal ssh_mode is_header=1
+
+  while IFS=',' read -r name role _cpu_cap _mem_cap cpu mem _load _osmem disk _iostat steal _nfsrtt _hung _oom ssh_mode; do
+    if [[ "$is_header" -eq 1 ]]; then is_header=0; continue; fi
+    [[ -z "$name" ]] && continue
+    card_text+=("$(render_node_card "$name" "$role" "$cpu" "$mem" "$disk" "$steal" "$ssh_mode")")
+  done <"$csv"
+
+  local total=${#card_text[@]}
+  (( total == 0 )) && return
+
+  local start
+  for ((start=0; start<total; start+=per_row)); do
+    local n_in_row=$(( total - start < per_row ? total - start : per_row ))
+    local -a lines_k
+    local k li
+    for ((k=0; k<n_in_row; k++)); do
+      mapfile -t "lines_$k" <<<"${card_text[$((start+k))]}"
+    done
+    for ((li=0; li<7; li++)); do
+      local row=""
+      for ((k=0; k<n_in_row; k++)); do
+        local -n arrref="lines_$k"
+        row+="${arrref[$li]} "
+      done
+      printf '%s\n' "${row% }"
+    done
+    printf '\n'
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -888,6 +1036,19 @@ main() {
   csv_to_md_table "$CSV_FILE" >>"$MD_FILE"
 
   report ""
+  report "--- Cluster node map ----------------------------------------------------"
+  local node_map_text
+  node_map_text="$(render_ascii_node_map "$CSV_FILE")"
+  report "$node_map_text"
+
+  md ""
+  md "## Cluster node map"
+  md ""
+  md '```'
+  strip_ansi <<<"$node_map_text" >>"$MD_FILE"
+  md '```'
+
+  report ""
   report "--- Notes ---------------------------------------------------------------"
   report "  * This is a single point-in-time snapshot. Re-run periodically (e.g. via"
   report "    an operator-scheduled cron job) and compare nodes.csv over time to see"
@@ -900,6 +1061,9 @@ main() {
   report "    signs worth escalating to the VMware/infrastructure team."
   report "  * Full raw command output per host is kept under: ${RAW_DIR}"
   report "  * Structured per-node data for trending/spreadsheets: ${CSV_FILE}"
+  report "  * Node map legend: [####----] = used/free vs. allocatable (CPU/Mem) or"
+  report "    disk capacity (Disk). steal = hypervisor CPU steal time. Colour/n-a"
+  report "    thresholds match the ones used elsewhere in this report."
   report "======================================================================"
 
   md ""
@@ -916,6 +1080,9 @@ main() {
   md "  VMware/infrastructure team."
   md "- Full raw command output per host is kept under \`${RAW_DIR}\`."
   md "- Structured per-node data for trending/spreadsheets: \`${CSV_FILE}\`."
+  md "- Node map legend: \`[####----]\` = used/free vs. allocatable (CPU/Mem) or"
+  md "  disk capacity (Disk). \`steal\` = hypervisor CPU steal time. Colour/n-a"
+  md "  thresholds match the ones used elsewhere in this report."
 
   log_ok "Done. Summary: ${SUMMARY_FILE} (Markdown: ${MD_FILE})"
 }

@@ -38,6 +38,26 @@ so it can never impact it:
   `iostat`, `nfsiostat`, `journalctl -k`), sampled a handful of times
   over a couple of seconds.
 
+## Cluster node map
+
+Every run ends with a plain-ASCII, at-a-glance layout of the cluster, e.g.:
+
+```
++--------------------------+ +--------------------------+ +--------------------------+
+| nuc1 (control-plane)     | | nuc2 (control-plane)     | | kingdel1 (control-plane) |
+| CPU   [#-----------]   8%| | CPU   [#-----------]   5%| | CPU   [#-----------]   9%|
+| MEM   [##----------]  18%| | MEM   [#-----------]   8%| | MEM   [###---------]  24%|
+| DISK  [##########--]  84%| | DISK  [##########--]  84%| | DISK  [#####-------]  45%|
+| steal:0%    ssh:ok       | | steal:0%    ssh:ok       | | steal:0%    ssh:ok       |
++--------------------------+ +--------------------------+ +--------------------------+
+```
+
+Bars are `[####----]` used-vs-free against allocatable (CPU/Mem) or disk
+capacity, coloured green/yellow/red using the same thresholds as the rest
+of the report. Deliberately plain 7-bit ASCII (`+ - | #`), not Unicode
+box/block characters, so column alignment can't be thrown off by locale or
+font - and no colour codes reach `summary.md`, only `summary.txt`/console.
+
 ## How it works
 
 1. Auto-discovers cluster nodes via `kubectl get nodes` - no IP address is
@@ -53,7 +73,10 @@ so it can never impact it:
    (`nfsiostat`), CPU steal time (`vmstat`), and recent kernel
    hung-task/OOM log lines. SSH is entirely optional (`--skip-ssh`) - the
    tool degrades gracefully to kubectl-only figures without it.
-5. Writes a Markdown summary (`summary.md` - renders cleanly everywhere,
+5. Renders an ASCII "cluster node map" - one fixed-width box per host with
+   CPU/Mem/Disk usage bars, CPU steal% and SSH reachability, several per
+   row - for a one-glance view of the whole cluster's layout and load.
+6. Writes a Markdown summary (`summary.md` - renders cleanly everywhere,
    including plain-text viewers on Windows, unlike the colourized
    `summary.txt`/terminal output), a CSV (for trending across repeated
    runs as agents are added), and full raw per-host output.
