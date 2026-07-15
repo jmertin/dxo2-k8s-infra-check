@@ -103,6 +103,24 @@ ts() { date '+%Y-%m-%d %H:%M:%S'; }
 # (a bare "${arr[*]}" would join with a newline instead).
 join_sp() { local IFS=' '; printf '%s' "$*"; }
 
+# resolve_host_ip <host> - first IP for a hostname via getent, or empty.
+# Wrapped in `timeout` on purpose: an unresolvable name can otherwise hang
+# for the resolver's full retry/backoff window (well past any of this
+# script's own SSH ConnectTimeout settings, since this is a completely
+# separate lookup) - observed hanging for 60s+ on a real run. This is only
+# ever used for a "does this hostname match" cross-check, so a resolution
+# that doesn't finish quickly is nothing lost - always degrade to empty.
+resolve_host_ip() {
+  local host="$1"
+  command -v getent >/dev/null 2>&1 || return 0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 3 getent hosts "$host" 2>/dev/null | awk '{print $1}' | head -n1 || true
+  else
+    getent hosts "$host" 2>/dev/null | awk '{print $1}' | head -n1 || true
+  fi
+  return 0
+}
+
 log_info() {
   printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$*"
   [[ -n "${LOG_FILE:-}" ]] && printf '[INFO] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
@@ -333,8 +351,8 @@ verify_cluster_reachable() {
     api_server="$(kube config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
     api_server="${api_server#https://}"; api_server="${api_server#http://}"; api_server="${api_server%%:*}"
     if [[ -n "$api_server" ]]; then
-      ip1="$(getent hosts "$api_server" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
-      ip2="$(getent hosts "$ENTRY_HOST" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+      ip1="$(resolve_host_ip "$api_server")"
+      ip2="$(resolve_host_ip "$ENTRY_HOST")"
       if [[ -n "$ip1" && -n "$ip2" && "$ip1" != "$ip2" ]]; then
         log_warn "kubeconfig API server (${api_server} -> ${ip1}) resolves differently than the supplied entry point (${ENTRY_HOST} -> ${ip2})."
         log_warn "  -> Continuing anyway, but double-check you targeted the intended cluster."
@@ -490,7 +508,7 @@ SSH_OPTS=(
 # worked, since a node's Kubernetes InternalIP is frequently not routable
 # from wherever this script is run (e.g. a bastion/jump box outside the
 # cluster's private LAN) even though a DNS name for the same host is.
-declare -A NODE_SSH_MODE=() # direct-fqdn | direct-ip | jump | none
+declare -A NODE_SSH_MODE=() # direct-fqdn | direct-ip | jump | local | none
 declare -A NODE_SSH_HOST=() # the actual host string that worked
 
 _ssh_direct() {
@@ -509,48 +527,56 @@ _ssh_jump() {
   "${cmd[@]}" "$@"
 }
 
-# Detects (once, memoised) whether the supplied entry-point host is this
-# same machine - e.g. this script is commonly run directly on the bastion/
-# NFS host, and that same hostname is naturally what gets passed as the
-# entry point. Jumping through yourself (-J) to reach a node is pointless
-# and, in practice, has triggered a stray interactive password prompt on
-# the jumped leg on at least one real cluster - so skip it outright rather
-# than rely solely on SSH_OPTS to suppress it.
-ENTRY_HOST_IS_LOCAL=""
-is_entry_host_local() {
-  if [[ -z "$ENTRY_HOST_IS_LOCAL" ]]; then
-    local n
-    ENTRY_HOST_IS_LOCAL=0
+# Detects (once per distinct host, memoised) whether the supplied host
+# string is this same machine - e.g. this script is commonly run directly
+# on the bastion/NFS host, and that same host is often ALSO the NFS server
+# itself (colocated), not just the supplied entry point. SSHing to
+# yourself - even just the "direct" attempt, before ever reaching the jump
+# fallback - has no bound on how long DNS resolution of your own hostname
+# might take if it's slow/unresponsive, which can hang well past
+# ConnectTimeout. Detecting this up front lets probing skip SSH entirely
+# for such a host (see remote_exec_script()'s "local" mode) instead of
+# hoping a timeout saves it.
+declare -A HOST_IS_LOCAL_CACHE=()
+is_host_local() {
+  local host="$1"
+  if [[ -z "${HOST_IS_LOCAL_CACHE[$host]:-}" ]]; then
+    local n result=0
     for n in "$(hostname -f 2>/dev/null || true)" "$(hostname -s 2>/dev/null || true)" "$(hostname 2>/dev/null || true)"; do
-      if [[ -n "$n" && "$n" == "$ENTRY_HOST" ]]; then
-        ENTRY_HOST_IS_LOCAL=1
+      if [[ -n "$n" && "$n" == "$host" ]]; then
+        result=1
         break
       fi
     done
-    if [[ "$ENTRY_HOST_IS_LOCAL" == "1" ]]; then
-      log_info "Entry point '${ENTRY_HOST}' matches this machine's own hostname - skipping the SSH jump-hop fallback (jumping through itself is pointless); only direct SSH to each node will be attempted."
-    fi
+    HOST_IS_LOCAL_CACHE["$host"]="$result"
   fi
-  [[ "$ENTRY_HOST_IS_LOCAL" == "1" ]]
+  [[ "${HOST_IS_LOCAL_CACHE[$host]}" == "1" ]]
 }
 
 # detect_ssh_mode <cache_key> <ip> [preferred_fqdn]
 #
-# Tries, in order: a preferred FQDN (e.g. "<node-name>.<ssh-domain>") direct,
-# the node's InternalIP direct, then (unless the entry point is this same
-# machine) the InternalIP via an SSH jump through ENTRY_HOST. The winning
-# host/mode is cached under <cache_key> so later calls for the same host
-# reuse it instead of re-probing.
+# If the target itself is this machine, skip SSH entirely (mode "local").
+# Otherwise tries, in order: a preferred FQDN (e.g. "<node-name>.<ssh-
+# domain>") direct, the node's InternalIP direct, then (unless the entry
+# point is this same machine - jumping through yourself is pointless, and
+# has triggered a stray interactive password prompt on the jumped leg on
+# at least one real cluster) the InternalIP via an SSH jump through
+# ENTRY_HOST. The winning host/mode is cached under <cache_key> so later
+# calls for the same host reuse it instead of re-probing.
 detect_ssh_mode() {
   local key="$1" ip="$2" preferred="${3:-}"
   if [[ -n "${NODE_SSH_MODE[$key]:-}" ]]; then
+    return 0
+  fi
+  if is_host_local "$ip" || { [[ -n "$preferred" ]] && is_host_local "$preferred"; }; then
+    NODE_SSH_MODE["$key"]="local"; NODE_SSH_HOST["$key"]=""
     return 0
   fi
   if [[ -n "$preferred" ]] && _ssh_direct "$preferred" true >/dev/null 2>&1; then
     NODE_SSH_MODE["$key"]="direct-fqdn"; NODE_SSH_HOST["$key"]="$preferred"
   elif _ssh_direct "$ip" true >/dev/null 2>&1; then
     NODE_SSH_MODE["$key"]="direct-ip"; NODE_SSH_HOST["$key"]="$ip"
-  elif ! is_entry_host_local && _ssh_jump "$ip" true >/dev/null 2>&1; then
+  elif ! is_host_local "$ENTRY_HOST" && _ssh_jump "$ip" true >/dev/null 2>&1; then
     NODE_SSH_MODE["$key"]="jump"; NODE_SSH_HOST["$key"]="$ip"
   else
     NODE_SSH_MODE["$key"]="none"; NODE_SSH_HOST["$key"]=""
@@ -560,6 +586,7 @@ detect_ssh_mode() {
 remote_exec() {
   local key="$1"; shift
   case "${NODE_SSH_MODE[$key]:-}" in
+    local)                 "$@" ;;
     direct-fqdn|direct-ip) _ssh_direct "${NODE_SSH_HOST[$key]}" "$@" ;;
     jump)                  _ssh_jump "${NODE_SSH_HOST[$key]}" "$@" ;;
     *) return 1 ;;
@@ -580,6 +607,7 @@ remote_exec() {
 remote_exec_script() {
   local key="$1" script="$2"
   case "${NODE_SSH_MODE[$key]:-}" in
+    local)                 printf '%s' "$script" | bash -s ;;
     direct-fqdn|direct-ip) printf '%s' "$script" | _ssh_direct "${NODE_SSH_HOST[$key]}" bash -s ;;
     jump)                  printf '%s' "$script" | _ssh_jump "${NODE_SSH_HOST[$key]}" bash -s ;;
     *) return 1 ;;
@@ -881,7 +909,11 @@ collect_host_metrics() {
     return
   fi
 
-  log_info "Host ${name} (${ip}): collecting OS-level metrics via SSH (${ssh_mode} -> ${NODE_SSH_HOST[$name]})..."
+  if [[ "$ssh_mode" == "local" ]]; then
+    log_info "Host ${name} (${ip}): this is the local machine - collecting OS-level metrics directly, no SSH needed..."
+  else
+    log_info "Host ${name} (${ip}): collecting OS-level metrics via SSH (${ssh_mode} -> ${NODE_SSH_HOST[$name]})..."
+  fi
   if ! raw="$(remote_exec_script "$name" "$(build_remote_probe)" 2>&1)"; then
     log_warn "Host ${name} (${ip}): remote probe command failed - raw output (if any) saved for review."
   fi
@@ -1048,6 +1080,9 @@ main() {
 
   report ""
   report "--- Per-node OS-level metrics ------------------------------------------"
+  if [[ "$SKIP_SSH" -eq 0 ]] && is_host_local "$ENTRY_HOST"; then
+    log_info "Entry point '${ENTRY_HOST}' matches this machine's own hostname - the SSH jump-hop fallback (-J) will be skipped for every host below (jumping through yourself is pointless); only direct SSH will be attempted, and any host that IS this machine will be probed locally with no SSH at all."
+  fi
   local i preferred_fqdn
   for i in "${!NODE_NAMES[@]}"; do
     preferred_fqdn=""
@@ -1068,7 +1103,7 @@ main() {
       resolved_ip="$server"
       if command -v getent >/dev/null 2>&1; then
         local looked_up
-        looked_up="$(getent hosts "$server" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+        looked_up="$(resolve_host_ip "$server")"
         [[ -n "$looked_up" ]] && resolved_ip="$looked_up"
       fi
       if [[ -n "${probed[$resolved_ip]:-}" ]]; then

@@ -87,3 +87,34 @@ services-check component-name heuristic well: 137 pods / 125 components,
 several matching the DX O2 UI service names directly (e.g.
 `apmservices-nass-001`, `apmservices-tas-001`, `apmservices-tracestore-001`
 ≈ NASS, TAS, Tracestore).
+
+2026-07-15 @ 16:05 - The user later provided the full report directory
+from that same run (not just pasted console logs). Replaying the exact
+node/entry-point topology through the fixes above (via hand-built
+`kubectl`/`hostname` mocks) surfaced a second, more fundamental hang: the
+NFS storage host in this architecture is colocated with the entry point
+(`s-ddcb-mon-nfs01` is both), and `getent hosts <name>` on an unresolvable
+name has no timeout at all in this script - observed hanging 60s+ (the
+resolver's own retry/backoff window, unrelated to any SSH ConnectTimeout).
+This affected all three `getent hosts` call sites, not just the NFS one.
+
+- Added `resolve_host_ip()`, wrapping every `getent hosts` lookup in
+  `timeout 3` (degrading to empty/no-op if `timeout` itself is missing) -
+  replaces the three previous inline `getent | awk | head` call sites.
+- Generalized the earlier `is_entry_host_local()` into `is_host_local()`
+  and used it in `detect_ssh_mode()` to add a new `local` SSH mode: if the
+  probed host itself (not just the entry point) resolves to this machine,
+  skip SSH entirely (both direct and jump) and run the probe script
+  directly via `bash -s` - no network hop, no hang risk, and it actually
+  gathers real data instead of leaving that host `n/a`. `remote_exec()`/
+  `remote_exec_script()` and the log line in `collect_host_metrics()`
+  updated accordingly; the entry-point-is-local notice moved to a single
+  upfront log line in `main()` rather than a side effect of the (now
+  side-effect-free) `is_host_local()` query function.
+
+Verified via a full replay of the real cluster's exact node topology
+(9 nodes + colocated NFS host) through hand-built `kubectl`/`hostname`
+mocks: previously hung for the full 60s test timeout, now completes in
+~50s (bounded by 9 × 5s ConnectTimeout for the genuinely-unreachable
+nodes) and correctly collects real local data - load average, memory,
+disk usage, steal time - for the colocated host.
