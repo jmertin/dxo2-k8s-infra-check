@@ -55,3 +55,35 @@ PVCs, warning events, an empty namespace, and a missing namespace - not
 yet run against a real DX O2 deployment. Added supporting
 `dxo2_services_check.conf.example`; updated `README.md`, `QUICKSTART.md`,
 and `.gitignore`.
+
+2026-07-15 @ 14:35 - Fixed bugs found from a real DX O2 cluster run
+(session logs dropped in `dump/`):
+
+- `dxo2_infra_eval.sh`: when run directly on the bastion/NFS host with
+  that same hostname as the entry point, the SSH jump-hop fallback (`-J`
+  through the entry point) was pointlessly jumping through itself, and on
+  this cluster that path surfaced a stray interactive `password:` prompt
+  despite `BatchMode=yes` (a known rough edge with ProxyJump's second-hop
+  auth in some OpenSSH builds) - the script would sit there until each of
+  the 9 nodes timed out instead of finishing. Added `is_entry_host_local()`
+  to skip the jump fallback outright when the entry point is this same
+  machine, and hardened `SSH_OPTS` with `PasswordAuthentication=no` and
+  `KbdInteractiveAuthentication=no` as defense-in-depth so no SSH attempt
+  from this script can ever block on interactive input, regardless of
+  cause.
+- `dxo2_infra_eval.sh`: "Currently used CPU/Mem" showed a misleading
+  "0 cores (0.0%)" when metrics-server wasn't installed on the cluster
+  (a real, valid state - not "measured and idle"). Now shows `NA` in that
+  case, in both `summary.txt`/console and `summary.md`.
+- `dxo2_services_check.sh`: a Deployment/StatefulSet/DaemonSet
+  deliberately scaled to 0/0 replicas (e.g. an unused Elasticsearch tier)
+  was flagged WARN; 0/0 is now correctly treated as OK, distinct from a
+  genuinely down `N/0` ready state which stays CRIT.
+
+All three fixes verified against hand-built `kubectl` mocks reproducing
+the exact observed scenario (self-hosted entry point, no metrics-server,
+0/0 workloads) before committing. Real cluster run itself validated the
+services-check component-name heuristic well: 137 pods / 125 components,
+several matching the DX O2 UI service names directly (e.g.
+`apmservices-nass-001`, `apmservices-tas-001`, `apmservices-tracestore-001`
+≈ NASS, TAS, Tracestore).

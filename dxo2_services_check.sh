@@ -414,7 +414,9 @@ collect_workloads() {
           ;;
       esac
       local verdict
-      if [[ "$readyc" == "$desiredc" && "$desiredc" != "0" ]]; then
+      if [[ "$readyc" == "$desiredc" ]]; then
+        # Includes 0/0: a workload deliberately scaled to zero replicas
+        # (e.g. an unused ES tier) is satisfied, not unhealthy.
         verdict="OK"
       elif [[ "$readyc" == "0" && "$desiredc" != "0" ]]; then
         verdict="CRIT"

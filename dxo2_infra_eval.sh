@@ -408,12 +408,14 @@ discover_nfs_targets() {
 # ---------------------------------------------------------------------------
 CLUSTER_TOP_NODES=""
 CLUSTER_TOP_PODS=""
+METRICS_AVAILABLE=0
 declare -A KTOP_CPU_PCT=()
 declare -A KTOP_MEM_PCT=()
 
 collect_cluster_top() {
   log_info "Collecting live cluster utilization via 'kubectl top' (requires metrics-server)..."
   if kube top nodes >/dev/null 2>&1; then
+    METRICS_AVAILABLE=1
     CLUSTER_TOP_NODES="$(kube top nodes --no-headers 2>/dev/null || true)"
     # No -t here on purpose: kubectl's column-aligned output uses runs of
     # spaces, and sort's default field-splitting (unlike -t' ') collapses
@@ -468,6 +470,13 @@ trap cleanup_ssh_control EXIT
 
 SSH_OPTS=(
   -o BatchMode=yes
+  # Belt-and-suspenders on top of BatchMode: explicitly forbid the two
+  # interactive auth methods so a misbehaving ProxyJump second hop (seen in
+  # some OpenSSH builds - the outer BatchMode setting doesn't always reach
+  # the final leg of a jumped connection) can never fall through to a live
+  # "password:" prompt. This script must never hang waiting on a human.
+  -o PasswordAuthentication=no
+  -o KbdInteractiveAuthentication=no
   -o ConnectTimeout=5
   -o StrictHostKeyChecking=accept-new
   -o LogLevel=ERROR
@@ -500,12 +509,38 @@ _ssh_jump() {
   "${cmd[@]}" "$@"
 }
 
+# Detects (once, memoised) whether the supplied entry-point host is this
+# same machine - e.g. this script is commonly run directly on the bastion/
+# NFS host, and that same hostname is naturally what gets passed as the
+# entry point. Jumping through yourself (-J) to reach a node is pointless
+# and, in practice, has triggered a stray interactive password prompt on
+# the jumped leg on at least one real cluster - so skip it outright rather
+# than rely solely on SSH_OPTS to suppress it.
+ENTRY_HOST_IS_LOCAL=""
+is_entry_host_local() {
+  if [[ -z "$ENTRY_HOST_IS_LOCAL" ]]; then
+    local n
+    ENTRY_HOST_IS_LOCAL=0
+    for n in "$(hostname -f 2>/dev/null || true)" "$(hostname -s 2>/dev/null || true)" "$(hostname 2>/dev/null || true)"; do
+      if [[ -n "$n" && "$n" == "$ENTRY_HOST" ]]; then
+        ENTRY_HOST_IS_LOCAL=1
+        break
+      fi
+    done
+    if [[ "$ENTRY_HOST_IS_LOCAL" == "1" ]]; then
+      log_info "Entry point '${ENTRY_HOST}' matches this machine's own hostname - skipping the SSH jump-hop fallback (jumping through itself is pointless); only direct SSH to each node will be attempted."
+    fi
+  fi
+  [[ "$ENTRY_HOST_IS_LOCAL" == "1" ]]
+}
+
 # detect_ssh_mode <cache_key> <ip> [preferred_fqdn]
 #
 # Tries, in order: a preferred FQDN (e.g. "<node-name>.<ssh-domain>") direct,
-# the node's InternalIP direct, then the InternalIP via an SSH jump through
-# ENTRY_HOST. The winning host/mode is cached under <cache_key> so later
-# calls for the same host reuse it instead of re-probing.
+# the node's InternalIP direct, then (unless the entry point is this same
+# machine) the InternalIP via an SSH jump through ENTRY_HOST. The winning
+# host/mode is cached under <cache_key> so later calls for the same host
+# reuse it instead of re-probing.
 detect_ssh_mode() {
   local key="$1" ip="$2" preferred="${3:-}"
   if [[ -n "${NODE_SSH_MODE[$key]:-}" ]]; then
@@ -515,7 +550,7 @@ detect_ssh_mode() {
     NODE_SSH_MODE["$key"]="direct-fqdn"; NODE_SSH_HOST["$key"]="$preferred"
   elif _ssh_direct "$ip" true >/dev/null 2>&1; then
     NODE_SSH_MODE["$key"]="direct-ip"; NODE_SSH_HOST["$key"]="$ip"
-  elif _ssh_jump "$ip" true >/dev/null 2>&1; then
+  elif ! is_entry_host_local && _ssh_jump "$ip" true >/dev/null 2>&1; then
     NODE_SSH_MODE["$key"]="jump"; NODE_SSH_HOST["$key"]="$ip"
   else
     NODE_SSH_MODE["$key"]="none"; NODE_SSH_HOST["$key"]=""
@@ -959,14 +994,29 @@ main() {
   report ""
   report "--- Cluster capacity vs. current usage -------------------------------"
   local cpu_used_pct mem_used_pct cpu_headroom mem_headroom
-  cpu_used_pct="$(awk -v a="$TOTAL_USED_CPU_M" -v b="$TOTAL_ALLOC_CPU_M" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
-  mem_used_pct="$(awk -v a="$TOTAL_USED_MEM_MI" -v b="$TOTAL_ALLOC_MEM_MI" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
+  local cpu_used_str mem_used_str cpu_used_str_plain mem_used_str_plain
   cpu_headroom=$(( TOTAL_ALLOC_CPU_M/1000 - BASELINE_RECOMMENDED_CPU ))
   mem_headroom=$(( TOTAL_ALLOC_MEM_MI/1024 - BASELINE_RECOMMENDED_MEM_GB ))
+  if [[ "$METRICS_AVAILABLE" -eq 1 ]]; then
+    cpu_used_pct="$(awk -v a="$TOTAL_USED_CPU_M" -v b="$TOTAL_ALLOC_CPU_M" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
+    mem_used_pct="$(awk -v a="$TOTAL_USED_MEM_MI" -v b="$TOTAL_ALLOC_MEM_MI" 'BEGIN{ if (b>0) printf "%.1f", (a/b)*100; else print "NA" }')"
+    cpu_used_str="$(( TOTAL_USED_CPU_M / 1000 )) cores ($(colourize_pct "$cpu_used_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") of allocatable)"
+    mem_used_str="$(( TOTAL_USED_MEM_MI / 1024 )) GiB ($(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") of allocatable)"
+    cpu_used_str_plain="$(( TOTAL_USED_CPU_M / 1000 )) cores (${cpu_used_pct}% of allocatable)"
+    mem_used_str_plain="$(( TOTAL_USED_MEM_MI / 1024 )) GiB (${mem_used_pct}% of allocatable)"
+  else
+    # metrics-server isn't available - "0 cores (0.0%)" would misleadingly
+    # read as "measured and idle" rather than "not measured at all".
+    cpu_used_pct="NA"; mem_used_pct="NA"
+    cpu_used_str="NA (metrics-server unavailable - see warning above)"
+    mem_used_str="NA (metrics-server unavailable - see warning above)"
+    cpu_used_str_plain="$cpu_used_str"
+    mem_used_str_plain="$mem_used_str"
+  fi
   report "  Allocatable CPU   : $(( TOTAL_ALLOC_CPU_M / 1000 )) cores  (recommended baseline: ${BASELINE_RECOMMENDED_CPU} cores)"
   report "  Allocatable Memory: $(( TOTAL_ALLOC_MEM_MI / 1024 )) GiB  (recommended baseline: ${BASELINE_RECOMMENDED_MEM_GB} GB)"
-  report "  Currently used CPU: $(( TOTAL_USED_CPU_M / 1000 )) cores ($(colourize_pct "$cpu_used_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") of allocatable)"
-  report "  Currently used Mem: $(( TOTAL_USED_MEM_MI / 1024 )) GiB ($(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") of allocatable)"
+  report "  Currently used CPU: ${cpu_used_str}"
+  report "  Currently used Mem: ${mem_used_str}"
   report "  Headroom above the DX O2 recommended baseline: ${cpu_headroom} CPU cores, ${mem_headroom} GB RAM."
   report "  (Adjust BASELINE_RECOMMENDED_* in the config file to match the sizing profile - small/medium/large - actually deployed; see the DX O2 26.1 sizing guide.)"
 
@@ -977,8 +1027,8 @@ main() {
   md "| --- | --- |"
   md "| Allocatable CPU | $(( TOTAL_ALLOC_CPU_M / 1000 )) cores (recommended baseline: ${BASELINE_RECOMMENDED_CPU}) |"
   md "| Allocatable Memory | $(( TOTAL_ALLOC_MEM_MI / 1024 )) GiB (recommended baseline: ${BASELINE_RECOMMENDED_MEM_GB} GB) |"
-  md "| Currently used CPU | $(( TOTAL_USED_CPU_M / 1000 )) cores (${cpu_used_pct}% of allocatable) |"
-  md "| Currently used Memory | $(( TOTAL_USED_MEM_MI / 1024 )) GiB (${mem_used_pct}% of allocatable) |"
+  md "| Currently used CPU | ${cpu_used_str_plain} |"
+  md "| Currently used Memory | ${mem_used_str_plain} |"
   md "| Headroom above recommended baseline | ${cpu_headroom} CPU cores, ${mem_headroom} GB RAM |"
   md ""
   md "_Adjust \`BASELINE_RECOMMENDED_*\` in the config file to match the sizing profile actually deployed; see the DX O2 26.1 sizing guide._"
