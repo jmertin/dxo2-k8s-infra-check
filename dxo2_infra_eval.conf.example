@@ -45,12 +45,27 @@ SSH_DOMAIN=""
 SAMPLE_SECONDS=2
 SAMPLE_COUNT=3
 
-# --debug-pod: use a short-lived busybox Pod per node instead of SSH for
-# OS-level metrics (useful when SSH access to nodes isn't available/
-# granted - see README.md for the full safety model). Off by default.
-COLLECT_VIA_DEBUG_POD=0
+# Debug-pod (a short-lived Pod per node) is the DEFAULT collection method
+# for OS-level metrics - no SSH access to nodes needed at all, just
+# kubectl. Set to 0 here (or pass --ssh) to prefer SSH instead. See
+# README.md for the full safety model (non-privileged, read-only host
+# mount, minimal resource requests, guaranteed cleanup).
+COLLECT_VIA_DEBUG_POD=1
+
+# Image used for the probe Pod. Must contain a POSIX shell ("sh") - the
+# probe script is delivered via "kubectl exec -i ... -- sh -s", the same
+# way it's piped over SSH stdin. Defaults to plain "busybox" (the same
+# image the DX O2 installer's own NFS-checker tooling uses, so it's often
+# already cached on every node). Override this if your cluster can't pull
+# from Docker Hub - e.g. a private/air-gapped registry mirror:
+#   DEBUG_POD_IMAGE="myregistry.example.com/library/busybox:1.36"
 DEBUG_POD_IMAGE="busybox"
+
+# Namespace to create the (self-deleting) probe Pod in.
 DEBUG_POD_NAMESPACE="default"
+
+# How long to wait for the probe Pod to reach Running before giving up on
+# that node (also the Pod's own activeDeadlineSeconds safety net).
 DEBUG_POD_TIMEOUT_SECONDS=60
 
 # Warning / critical thresholds (percent, unless noted) used only to colour

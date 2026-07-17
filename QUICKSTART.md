@@ -14,25 +14,38 @@
    cp dxo2_infra_eval.conf.example dxo2_infra_eval.conf
    ```
 
-3. First run without SSH, to confirm kubectl-based discovery works safely:
+3. First run with `--skip-ssh`, to confirm kubectl-based discovery works
+   safely before touching anything else (this also gets you the "Per-node
+   allocated pod resources" table, which needs nothing but `kubectl`):
 
    ```sh
    ./dxo2_infra_eval.sh <your-api-server-or-bastion-fqdn-or-ip> --skip-ssh
    ```
 
-4. Once that looks right, run the full collection (adds SSH-based OS-level
-   metrics per node). SSH defaults to whoever runs the script - **root
-   is not required**, and almost everything collected works as any
-   regular user (see README.md for the one exception: kernel hung-task/
-   OOM detection, which just needs root or `systemd-journal`/`adm` group
-   membership and degrades gracefully without it). Only pass `-u` if the
-   account with cluster-wide key access differs from whoever is running
-   the script:
+4. Once that looks right, run the full collection. **This needs no SSH
+   access at all by default** - it uses a temporary, non-privileged
+   `busybox` Pod per node instead (see README.md for the full safety
+   model: minimal footprint, read-only host mount, guaranteed cleanup).
+   That needs `create`/`exec`/`delete` on Pods in the target namespace
+   (default `default`; override with `--debug-pod-namespace`) - checked
+   once upfront, with automatic fallback to SSH, then to kubectl/
+   node-description-only data, if that permission isn't there:
 
    ```sh
    ./dxo2_infra_eval.sh <your-api-server-or-bastion-fqdn-or-ip>
+   ```
+
+   If you'd rather use SSH (pass `--ssh`), **root is not required there
+   either** - it defaults to whoever runs the script, and almost
+   everything collected works as any regular user (see README.md for the
+   one exception: kernel hung-task/OOM detection, which just needs root
+   or `systemd-journal`/`adm` group membership and degrades gracefully
+   without it):
+
+   ```sh
+   ./dxo2_infra_eval.sh <your-api-server-or-bastion-fqdn-or-ip> --ssh
    # or, if a different account has the cluster-wide SSH key:
-   ./dxo2_infra_eval.sh <your-api-server-or-bastion-fqdn-or-ip> -u <ssh-user>
+   ./dxo2_infra_eval.sh <your-api-server-or-bastion-fqdn-or-ip> --ssh -u <ssh-user>
    ```
 
 5. Read the output:
@@ -58,32 +71,39 @@
 ./dxo2_infra_eval.sh <entry-host> --nodes node1,node2
 ```
 
-### No SSH access to the nodes? Use --debug-pod instead
+### The debug-pod image is failing to pull / your registry needs a different one
 
-If SSH isn't set up (or the account you have isn't authorized on the
-nodes - a real situation this tool hit), collect the same OS-level
-metrics via a temporary, non-privileged `busybox` Pod per node instead:
+`--debug-pod-image` (or `DEBUG_POD_IMAGE` in the config file) lets you
+point at any image containing a POSIX shell - useful for an air-gapped
+cluster whose nodes can't reach Docker Hub:
 
 ```sh
-./dxo2_infra_eval.sh <entry-host> --debug-pod
+./dxo2_infra_eval.sh <entry-host> --debug-pod-image myregistry.example.com/library/busybox:1.36
 ```
 
-This needs `create`/`exec`/`delete` on Pods in the target namespace
-(default: `default`; override with `--debug-pod-namespace`) - a
-different, broader permission than the rest of this read-only tool,
-which only ever needs `get`. It's checked once upfront; if missing, the
-run falls back to SSH/kubectl-only metrics automatically. See
-README.md for the full safety model (non-privileged, read-only host
-mount, minimal resource requests, guaranteed cleanup).
+### Prefer SSH, or no Pod-create permission at all? Use --ssh
+
+```sh
+./dxo2_infra_eval.sh <entry-host> --ssh
+```
+
+If `--debug-pod`'s permission check fails, this happens automatically
+for the rest of that run anyway - `--ssh` is only needed if you want to
+skip straight to SSH without waiting for that check.
 
 ### Troubleshooting
 
 - `kubectl` errors immediately -> your kubeconfig isn't pointed at the
   cluster, or the API isn't reachable from this machine.
-- A node shows `ssh_mode=none` in `nodes.csv` -> SSH key-based access
-  isn't set up for `SSH_USER` on that node (or firewall/network is
-  blocking it); kubectl-derived figures are still recorded. Consider
-  `--debug-pod` (above) as an alternative.
+- A node shows `metrics_source=allocated` in `nodes.csv` -> neither the
+  default debug-pod nor SSH worked for that node, so CPU/Mem/Disk are
+  showing what pods have *requested* from the node's own description
+  (see "Per-node allocated pod resources" in the report), not measured
+  OS usage - check the warnings above it for why (RBAC? no SSH keys?).
+- A node shows `metrics_source=unavailable`/`ssh_mode=unreachable` with
+  no numbers at all -> that host isn't a cluster member (e.g. a
+  dedicated NFS server) and none of the three collection tiers apply;
+  only `kubectl`-derived figures (if any) are shown.
 - A metric column shows `NA` -> the tool that feeds it (e.g. `sysstat` for
   `iostat`/`mpstat`, `nfs-utils` for `nfsiostat`) isn't installed on that
   node. The script tells you which package to ask the node admin to add;
@@ -95,7 +115,8 @@ mount, minimal resource requests, guaranteed cleanup).
   `kubectl describe pod <name> -n <namespace>` (the exact command is
   printed in the warning) - common causes are a PodSecurity policy, an
   image pull restriction in an air-gapped registry, or a taint this
-  tool's broad toleration doesn't actually satisfy.
+  tool's broad toleration doesn't actually satisfy. The run falls back
+  to `--ssh` automatically either way.
 
 ## dxo2_services_check.sh - DX O2 service health check
 

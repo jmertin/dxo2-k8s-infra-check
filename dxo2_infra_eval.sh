@@ -17,29 +17,29 @@
 #               against a live production cluster:
 #                 - No synthetic benchmark is ever run (no fio, dd, iperf,
 #                   the DX O2 installer's dxi-fio-* NFS load test, etc.)
-#                 - By default, no Pod/DaemonSet/Job is ever deployed and
-#                   no SSH command writes anything - only standard,
-#                   low-overhead OS monitoring utilities are run (uptime,
-#                   free, df, vmstat, mpstat, iostat, nfsiostat,
-#                   journalctl -k), sampled a handful of times.
-#                 - Optional --debug-pod mode (off by default) is the one
-#                   exception: it creates one short-lived, non-privileged
-#                   busybox Pod per node (read-only host-root mount, no
-#                   extra capabilities, ~200m CPU/64Mi memory request) as
-#                   an SSH-free alternative for the OS-level metrics -
-#                   useful when SSH access to nodes isn't available/
-#                   granted. Every created Pod is deleted immediately
-#                   after use and also tracked for best-effort cleanup on
-#                   exit (even on error/Ctrl-C), the same way the SSH
-#                   ControlMaster socket dir already is.
-#                 - No package is ever installed on any node, in either
-#                   mode.
+#                 - Every remote command is a standard, low-overhead OS
+#                   monitoring utility (uptime, free, df, vmstat, mpstat,
+#                   iostat, nfsiostat, journalctl -k), sampled a handful
+#                   of times - nothing ever writes anything.
+#                 - OS-level metrics are collected by DEFAULT via a
+#                   short-lived, non-privileged busybox Pod per node
+#                   (read-only host-root mount, no extra capabilities,
+#                   ~10m CPU/16Mi memory request) - no node SSH access
+#                   needed at all, just kubectl. Every created Pod is
+#                   deleted immediately after use and also tracked for
+#                   best-effort cleanup on exit (even on error/Ctrl-C).
+#                   Pass --ssh to use SSH instead. If neither Pod-create
+#                   permission nor SSH is available, per-node figures
+#                   fall back further to node-description/pod-allocation
+#                   data from kubectl alone (clearly labelled as such -
+#                   see "metrics_source" in nodes.csv) rather than blank.
+#                 - No package is ever installed on any node, in any mode.
 #
 # Requires:     bash 4+, kubectl (configured against the target cluster).
-#               Optional: ssh (key-based access to nodes - the script
-#               degrades to kubectl-only data without it). See the binary
-#               checks below for what to install where if something is
-#               missing; this script never installs anything on its own.
+#               Optional: ssh (key-based access to nodes, for --ssh mode).
+#               See the binary checks below for what to install where if
+#               something is missing; this script never installs anything
+#               on its own, on the local machine or on any node.
 #
 # Context:      See the accompanying README.md for the environment this was
 #               built against. Running DX O2 on a VMware/ESX cluster instead
@@ -85,10 +85,13 @@ NODE_FILTER=""
 OUTPUT_BASE_DIR="${SCRIPT_DIR}/dxo2_infra_eval_reports"
 CONFIG_FILE="${SCRIPT_DIR}/dxo2_infra_eval.conf"
 
-# --debug-pod: use a short-lived busybox Pod per node instead of SSH for
-# OS-level metrics. Off by default - SSH remains the default collection
-# path since it never touches the cluster scheduler at all.
-COLLECT_VIA_DEBUG_POD=0
+# Debug-pod (a short-lived busybox Pod per node) is the DEFAULT collection
+# path for OS-level metrics: root SSH is commonly locked down, and this
+# needs no node SSH access at all - just kubectl. Permissions are checked
+# upfront (see check_debug_pod_permissions()) and it falls back to SSH,
+# then further to kubectl/node-description-only data, automatically if
+# unavailable. Pass --ssh to prefer SSH instead.
+COLLECT_VIA_DEBUG_POD=1
 DEBUG_POD_IMAGE="busybox"
 DEBUG_POD_NAMESPACE="default"
 DEBUG_POD_TIMEOUT_SECONDS=60
@@ -186,31 +189,38 @@ Required:
 
 Options:
   -k, --kubeconfig <path>   kubeconfig file to use (default: \$KUBECONFIG or ~/.kube/config)
+  -n, --nodes <list>        Comma separated list of node names to limit the scan to
+      --skip-ssh            Do not attempt any per-node OS-level collection at all
+                            (SSH or debug-pod); kubectl/node-description metrics only
+
+  --debug-pod is the DEFAULT collection method for OS-level metrics (a
+  short-lived busybox Pod per node - see Safety below) - no SSH needed:
+      --debug-pod           Explicit no-op (already the default) - kept for clarity
+      --debug-pod-image <img>      Image to use (default: ${DEBUG_POD_IMAGE})
+      --debug-pod-namespace <ns>   Namespace to create the probe Pod in (default: ${DEBUG_POD_NAMESPACE})
+
+  --ssh switches to SSH instead of debug-pod for OS-level metrics:
+      --ssh                  Use SSH instead of debug-pod for this run
   -u, --ssh-user <user>     SSH user for node-level metrics (default: ${SSH_USER})
   -i, --ssh-key <path>      SSH private key to use (default: ssh-agent / default identity)
   -d, --ssh-domain <domain> DNS domain to append to each node's Kubernetes name (e.g. "example.com"
                             tries "<node-name>.example.com" first) before falling back to the
                             node's InternalIP - useful when InternalIPs are not routable from
                             wherever this script runs but per-node DNS names are
-  -n, --nodes <list>        Comma separated list of node names to limit the scan to
-      --skip-ssh            Do not attempt SSH; collect kubectl-derived metrics only
-      --debug-pod           Use a short-lived busybox Pod per node instead of SSH for
-                            OS-level metrics (see --debug-pod-image/-namespace below).
-                            Useful when SSH access to nodes isn't available. Each Pod
-                            is non-privileged, mounts the host root read-only, requests
-                            ~10m CPU/16Mi memory, and is deleted immediately after use.
-      --debug-pod-image <img>      Image to use for --debug-pod (default: ${DEBUG_POD_IMAGE})
-      --debug-pod-namespace <ns>   Namespace to create the probe Pod in (default: ${DEBUG_POD_NAMESPACE})
+
   -o, --output-dir <path>   Directory to write reports to (default: ${OUTPUT_BASE_DIR})
   -c, --config <path>       Config file to source (default: ${CONFIG_FILE})
   -h, --help                Show this help and exit
 
 Safety: this tool is READ-ONLY and never runs a synthetic benchmark or
-installs software. By default it never deploys a Pod/DaemonSet either -
-the one opt-in exception is --debug-pod (see above), which is still
-non-privileged, read-only against the host, minimal-footprint, and
-self-cleaning. It only samples standard OS monitoring commands for a few
-seconds per node to evaluate current CPU / memory / disk / NFS I/O load.
+installs software. The default debug-pod collection method is
+non-privileged, read-only against the host, minimal-footprint (~10m
+CPU/16Mi memory request), and self-cleaning (deleted immediately after
+use, plus tracked for best-effort cleanup on exit). It only samples
+standard OS monitoring commands for a few seconds per node to evaluate
+current CPU / memory / disk / NFS I/O load. If neither debug-pod nor SSH
+is usable, per-node figures fall back to node-description/pod-allocation
+data from kubectl alone, clearly labelled as such.
 EOF
 }
 
@@ -236,10 +246,14 @@ check_prerequisites() {
   local missing=0
   require_cmd kubectl "install the kubectl CLI matching your cluster version (see https://kubernetes.io/docs/tasks/tools/)" || missing=1
 
-  if [[ "$SKIP_SSH" -eq 0 ]]; then
+  # Only relevant to SSH mode - debug-pod (the default) needs no local ssh
+  # binary at all, just kubectl. If debug-pod later falls back to SSH
+  # (e.g. missing Pod-create RBAC) and ssh is ALSO missing here, that's
+  # handled at the fallback point in main() instead.
+  if [[ "$COLLECT_VIA_DEBUG_POD" -eq 0 && "$SKIP_SSH" -eq 0 ]]; then
     if ! command -v ssh >/dev/null 2>&1; then
-      log_warn "'ssh' was not found on this host. Falling back to kubectl-only metrics (equivalent to --skip-ssh)."
-      log_warn "  -> Install the openssh-clients package on this host if node-level OS metrics are desired."
+      log_warn "'ssh' was not found on this host. Falling back to kubectl/node-description metrics only."
+      log_warn "  -> Install the openssh-clients package on this host if SSH-based node-level OS metrics are desired."
       SKIP_SSH=1
     fi
   fi
@@ -295,6 +309,7 @@ while [[ $# -gt 0 ]]; do
     -d|--ssh-domain) SSH_DOMAIN="${2:-}"; shift 2 ;;
     -n|--nodes) NODE_FILTER="${2:-}"; shift 2 ;;
     --skip-ssh) SKIP_SSH=1; shift ;;
+    --ssh) COLLECT_VIA_DEBUG_POD=0; shift ;;
     --debug-pod) COLLECT_VIA_DEBUG_POD=1; shift ;;
     --debug-pod-image) DEBUG_POD_IMAGE="${2:-}"; shift 2 ;;
     --debug-pod-namespace) DEBUG_POD_NAMESPACE="${2:-}"; shift 2 ;;
@@ -337,7 +352,7 @@ CSV_FILE="${REPORT_DIR}/nodes.csv"
 : >"$LOG_FILE"
 : >"$SUMMARY_FILE"
 : >"$MD_FILE"
-printf 'node,role,cpu_cap_cores,mem_cap_gb,kubectl_cpu_pct,kubectl_mem_pct,load_avg,os_cpu_used_pct,os_mem_used_pct,disk_max_used_pct,iostat_max_util_pct,cpu_steal_pct,nfs_avg_rtt_ms,hung_task_events,oom_events,ssh_mode\n' >"$CSV_FILE"
+printf 'node,role,cpu_cap_cores,mem_cap_gb,kubectl_cpu_pct,kubectl_mem_pct,load_avg,cpu_used_pct,mem_used_pct,disk_used_pct,iostat_max_util_pct,cpu_steal_pct,nfs_avg_rtt_ms,hung_task_events,oom_events,metrics_source,ssh_mode\n' >"$CSV_FILE"
 
 report() {
   printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
@@ -409,12 +424,21 @@ declare -a NODE_CPU_CAP=()
 declare -a NODE_MEM_CAP=()
 declare -a NODE_CPU_ALLOC=()
 declare -a NODE_MEM_ALLOC=()
+declare -a NODE_EPHEMERAL_CAP=()
+declare -a NODE_EPHEMERAL_ALLOC=()
+# Same allocatable/capacity data, also keyed by node name for convenient
+# lookup from code that only has the name (e.g. the pod-resource-request
+# fallback in collect_host_metrics()), without needing to track array
+# indices in parallel.
+declare -A NODE_CPU_ALLOC_BY_NAME=()
+declare -A NODE_MEM_ALLOC_BY_NAME=()
+declare -A NODE_EPHEMERAL_ALLOC_BY_NAME=()
 
 discover_nodes() {
   log_info "Auto-discovering cluster nodes via kubectl..."
-  local name ip cpu_cap mem_cap cpu_alloc mem_alloc role
+  local name ip cpu_cap mem_cap cpu_alloc mem_alloc eph_cap eph_alloc role
 
-  while IFS='|' read -r name ip cpu_cap mem_cap cpu_alloc mem_alloc; do
+  while IFS='|' read -r name ip cpu_cap mem_cap cpu_alloc mem_alloc eph_cap eph_alloc; do
     [[ -z "$name" ]] && continue
     if [[ -n "$NODE_FILTER" ]] && [[ ",${NODE_FILTER}," != *",${name},"* ]]; then
       continue
@@ -432,7 +456,12 @@ discover_nodes() {
     NODE_MEM_CAP+=("$mem_cap")
     NODE_CPU_ALLOC+=("$cpu_alloc")
     NODE_MEM_ALLOC+=("$mem_alloc")
-  done < <(kube get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.addresses[?(@.type=="InternalIP")].address}{"|"}{.status.capacity.cpu}{"|"}{.status.capacity.memory}{"|"}{.status.allocatable.cpu}{"|"}{.status.allocatable.memory}{"\n"}{end}')
+    NODE_EPHEMERAL_CAP+=("$eph_cap")
+    NODE_EPHEMERAL_ALLOC+=("$eph_alloc")
+    NODE_CPU_ALLOC_BY_NAME["$name"]="$cpu_alloc"
+    NODE_MEM_ALLOC_BY_NAME["$name"]="$mem_alloc"
+    NODE_EPHEMERAL_ALLOC_BY_NAME["$name"]="$eph_alloc"
+  done < <(kube get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.status.addresses[?(@.type=="InternalIP")].address}{"|"}{.status.capacity.cpu}{"|"}{.status.capacity.memory}{"|"}{.status.allocatable.cpu}{"|"}{.status.allocatable.memory}{"|"}{.status.capacity.ephemeral-storage}{"|"}{.status.allocatable.ephemeral-storage}{"\n"}{end}')
 
   if [[ "${#NODE_NAMES[@]}" -eq 0 ]]; then
     log_err "No nodes discovered via kubectl (check --nodes filter if used). Aborting."
@@ -491,24 +520,77 @@ collect_cluster_top() {
 }
 
 # ---------------------------------------------------------------------------
+# Per-node allocated (requested) pod resources - a single, cheap,
+# always-available "kubectl get pods" call, independent of metrics-server,
+# SSH, or debug-pod access. This is what Kubernetes has actually committed
+# to each node (the sum of container resource *requests* for pods
+# scheduled there), not measured OS-level usage - used both for its own
+# "Per-node allocated pod resources" report section, and as the fallback
+# data source for the CPU/Mem/Disk cards when no OS-level probe succeeds
+# (see collect_host_metrics()).
+# ---------------------------------------------------------------------------
+declare -A NODE_ALLOC_REQ_CPU_M=()
+declare -A NODE_ALLOC_REQ_MEM_MI=()
+declare -A NODE_ALLOC_REQ_EPHEMERAL_MI=()
+declare -A NODE_ALLOC_POD_COUNT=()
+
+collect_pod_resource_totals() {
+  log_info "Collecting per-node allocated (requested) pod resources via kubectl..."
+  local nodeName containers_blob part cpu mem eph
+  while IFS='|' read -r nodeName containers_blob; do
+    [[ -z "$nodeName" ]] && continue
+    : "${NODE_ALLOC_REQ_CPU_M[$nodeName]:=0}"
+    : "${NODE_ALLOC_REQ_MEM_MI[$nodeName]:=0}"
+    : "${NODE_ALLOC_REQ_EPHEMERAL_MI[$nodeName]:=0}"
+    NODE_ALLOC_POD_COUNT["$nodeName"]=$(( ${NODE_ALLOC_POD_COUNT[$nodeName]:-0} + 1 ))
+
+    local -a parts
+    IFS=';' read -ra parts <<<"$containers_blob"
+    for part in "${parts[@]}"; do
+      [[ -z "$part" ]] && continue
+      IFS=',' read -r cpu mem eph <<<"$part"
+      NODE_ALLOC_REQ_CPU_M["$nodeName"]=$(( NODE_ALLOC_REQ_CPU_M[$nodeName] + $(to_millicores "$cpu") ))
+      NODE_ALLOC_REQ_MEM_MI["$nodeName"]=$(( NODE_ALLOC_REQ_MEM_MI[$nodeName] + $(to_mib "$mem") ))
+      NODE_ALLOC_REQ_EPHEMERAL_MI["$nodeName"]=$(( NODE_ALLOC_REQ_EPHEMERAL_MI[$nodeName] + $(to_mib "$eph") ))
+    done
+  done < <(kube get pods --all-namespaces -o jsonpath='{range .items[*]}{.spec.nodeName}{"|"}{range .spec.containers[*]}{.resources.requests.cpu}{","}{.resources.requests.memory}{","}{.resources.requests.ephemeral-storage}{";"}{end}{"\n"}{end}' 2>/dev/null || true)
+
+  log_ok "Collected allocated-resource totals for ${#NODE_ALLOC_POD_COUNT[@]} node(s) with scheduled pods."
+}
+
+# ---------------------------------------------------------------------------
 # Unit conversion helpers (Kubernetes quantity strings -> plain numbers)
 # ---------------------------------------------------------------------------
 to_millicores() {
   local v="$1"
+  [[ -z "$v" ]] && { printf '0'; return; }
   if [[ "$v" == *m ]]; then
     printf '%s' "${v%m}"
   else
-    printf '%s' "$(( ${v%%.*} * 1000 ))"
+    # Plain core count, possibly fractional (e.g. "0.5", "1.5") - node
+    # capacity/allocatable is always a whole number or "m"-suffixed, but
+    # pod resource *requests* commonly use decimal core notation, which
+    # ${v%%.*}-style integer truncation would silently round down to 0.
+    awk -v x="$v" 'BEGIN{printf "%d", x*1000}'
   fi
 }
 
 to_mib() {
   local v="$1"
+  [[ -z "$v" ]] && { printf '0'; return; }
   case "$v" in
     *Ki) printf '%s' "$(( ${v%Ki} / 1024 ))" ;;
     *Mi) printf '%s' "${v%Mi}" ;;
     *Gi) printf '%s' "$(( ${v%Gi} * 1024 ))" ;;
-    *)   printf '%s' "$v" ;;
+    *Ti) printf '%s' "$(( ${v%Ti} * 1024 * 1024 ))" ;;
+    # Node capacity/allocatable is always Ki-suffixed, but pod resource
+    # *requests* may legitimately use decimal-SI units or plain bytes.
+    *K)  awk -v x="${v%K}" 'BEGIN{printf "%d", x*1000/1048576}' ;;
+    *M)  awk -v x="${v%M}" 'BEGIN{printf "%d", x*1000000/1048576}' ;;
+    *G)  awk -v x="${v%G}" 'BEGIN{printf "%d", x*1000000000/1048576}' ;;
+    *T)  awk -v x="${v%T}" 'BEGIN{printf "%d", x*1000000000000/1048576}' ;;
+    *[0-9]) awk -v x="$v" 'BEGIN{printf "%d", x/1048576}' ;; # plain bytes
+    *) printf '0' ;; # unrecognised format - degrade to 0, never crash arithmetic
   esac
 }
 
@@ -1177,6 +1259,7 @@ render_node_card() {
     jump)                  ssh_label="ssh:jump"; ssh_colour="$C_GRN" ;;
     local)                 ssh_label="local"; ssh_colour="$C_GRN" ;;
     debug-pod)             ssh_label="debug-pod"; ssh_colour="$C_GRN" ;;
+    alloc)                 ssh_label="alloc"; ssh_colour="$C_YEL" ;;
     *)                     ssh_label="ssh:n/a"; ssh_colour="$C_YEL" ;;
   esac
   steal_txt="steal:$(fmt_pct4 "$steal_pct" | sed 's/^ *//')"
@@ -1201,12 +1284,12 @@ render_ascii_node_map() {
   local -a card_text=()
   local line name role cpu mem disk steal ssh_mode is_header=1
 
-  # CPU/Mem bars deliberately read the OS-level columns (os_cpu_used_pct,
-  # os_mem_used_pct), not the kubectl-top ones - the latter need
-  # metrics-server, which plenty of real clusters don't have installed,
-  # and would leave every card's CPU/Mem blank even on hosts we have full
-  # OS-level data for. Disk/steal are already OS-level-only.
-  while IFS=',' read -r name role _cpu_cap _mem_cap _ktop_cpu _ktop_mem _load cpu mem disk _iostat steal _nfsrtt _hung _oom ssh_mode; do
+  # CPU/Mem bars deliberately read the cpu_used_pct/mem_used_pct columns,
+  # not the kubectl-top ones - the latter need metrics-server, which
+  # plenty of real clusters don't have installed, and would leave every
+  # card's CPU/Mem blank even on hosts we have real (or allocation-
+  # fallback) data for. Disk/steal come only from an actual OS-level probe.
+  while IFS=',' read -r name role _cpu_cap _mem_cap _ktop_cpu _ktop_mem _load cpu mem disk _iostat steal _nfsrtt _hung _oom _metrics_source ssh_mode; do
     if [[ "$is_header" -eq 1 ]]; then is_header=0; continue; fi
     [[ -z "$name" ]] && continue
     card_text+=("$(render_node_card "$name" "$role" "$cpu" "$mem" "$disk" "$steal" "$ssh_mode")")
@@ -1257,10 +1340,38 @@ collect_host_metrics() {
   fi
 
   if [[ "$SKIP_SSH" -eq 1 && "$already_fetched" -eq 0 ]] || [[ "$ssh_mode" == "none" ]]; then
-    log_warn "Host ${name} (${ip}): no OS-level metrics available - recording kubectl-derived metrics only."
+    # No OS-level probe worked (or none was attempted). Rather than blank
+    # NA across the board, fall back to what the node's own description
+    # already tells us via kubectl: allocatable capacity, and the sum of
+    # what's currently *requested* by pods scheduled there (see
+    # collect_pod_resource_totals()). This is NOT measured OS usage - it's
+    # clearly flagged via the metrics_source column/label so it's never
+    # mistaken for the real thing.
+    local alloc_cpu_pct="NA" alloc_mem_pct="NA" alloc_disk_pct="NA" metrics_source="unavailable" fallback_ssh_mode="unreachable"
+    if [[ -n "$k8s_node" && -n "${NODE_ALLOC_POD_COUNT[$k8s_node]:-}" ]]; then
+      local node_alloc_cpu_m node_alloc_mem_mi node_alloc_eph_mi
+      node_alloc_cpu_m="$(to_millicores "${NODE_CPU_ALLOC_BY_NAME[$k8s_node]:-0}")"
+      node_alloc_mem_mi="$(to_mib "${NODE_MEM_ALLOC_BY_NAME[$k8s_node]:-0}")"
+      node_alloc_eph_mi="$(to_mib "${NODE_EPHEMERAL_ALLOC_BY_NAME[$k8s_node]:-0}")"
+      alloc_cpu_pct="$(awk -v a="${NODE_ALLOC_REQ_CPU_M[$k8s_node]:-0}" -v b="$node_alloc_cpu_m" 'BEGIN{ if (b>0) printf "%.0f", (a/b)*100; else print "NA" }')"
+      alloc_mem_pct="$(awk -v a="${NODE_ALLOC_REQ_MEM_MI[$k8s_node]:-0}" -v b="$node_alloc_mem_mi" 'BEGIN{ if (b>0) printf "%.0f", (a/b)*100; else print "NA" }')"
+      # Ephemeral-storage requests are commonly left unset by workloads
+      # (unlike cpu/memory), so this is often NA even when cpu/mem aren't -
+      # an honest reflection of what the node description actually offers.
+      alloc_disk_pct="$(awk -v a="${NODE_ALLOC_REQ_EPHEMERAL_MI[$k8s_node]:-0}" -v b="$node_alloc_eph_mi" 'BEGIN{ if (b>0 && a>0) printf "%.0f", (a/b)*100; else print "NA" }')"
+      metrics_source="allocated"
+      fallback_ssh_mode="alloc"
+      log_warn "Host ${name}: no OS-level access - showing pod-requested resources from the node description instead (NOT measured OS usage; see 'Per-node allocated pod resources' above)."
+    else
+      log_warn "Host ${name} (${ip}): no OS-level metrics available - recording kubectl-derived metrics only."
+    fi
     printf 'No OS-level probe attempted or available for %s (%s)\n' "$name" "$ip" >"${RAW_DIR}/${name}.log"
-    write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},NA,NA,NA,NA,NA,NA,NA,NA,NA,unreachable"
-    report "  ${name} (${role}): no OS-level metrics - kubectl-only. cpu=${KTOP_CPU_PCT[$name]:-NA}% mem=${KTOP_MEM_PCT[$name]:-NA}%"
+    write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},NA,${alloc_cpu_pct},${alloc_mem_pct},${alloc_disk_pct},NA,NA,NA,NA,NA,${metrics_source},${fallback_ssh_mode}"
+    if [[ "$metrics_source" == "allocated" ]]; then
+      report "  ${name} (${role}): allocated (requested by pods, NOT measured) - cpu=$(colourize_pct "$alloc_cpu_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") mem=$(colourize_pct "$alloc_mem_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk=$(colourize_pct "$alloc_disk_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT")"
+    else
+      report "  ${name} (${role}): no OS-level metrics - kubectl-only. cpu=${KTOP_CPU_PCT[$name]:-NA}% mem=${KTOP_MEM_PCT[$name]:-NA}%"
+    fi
     return
   fi
 
@@ -1357,7 +1468,7 @@ collect_host_metrics() {
     oom_n="NA"
   fi
 
-  write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg},${cpu_used_pct},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},${ssh_mode}"
+  write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg},${cpu_used_pct},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},measured,${ssh_mode}"
 
   report "  ${name} (${role}) load_avg=${loadavg} cpu=$(colourize_pct "$cpu_used_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") mem=$(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk_max=$(colourize_pct "$disk_max_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT") io_util_max=$(colourize_pct "$iostat_max_util" 70 90) cpu_steal=$(colourize_pct "$steal_pct" "$STEAL_WARN_PCT" "$STEAL_CRIT_PCT") nfs_rtt=${nfs_rtt}ms hung_task_lines=${hung_n} oom_lines=${oom_n}"
 
@@ -1420,6 +1531,7 @@ main() {
   discover_nodes
   discover_nfs_targets
   collect_cluster_top
+  collect_pod_resource_totals
   compute_cluster_totals
 
   report ""
@@ -1464,6 +1576,33 @@ main() {
   md ""
   md "_Adjust \`BASELINE_RECOMMENDED_*\` in the config file to match the sizing profile actually deployed; see the DX O2 26.1 sizing guide._"
 
+  report ""
+  report "--- Per-node allocated pod resources (kubectl, always available) ------"
+  md ""
+  md "## Per-node allocated pod resources"
+  md ""
+  md "_Sum of container resource **requests** for pods scheduled on each node -"
+  md "always available via kubectl, independent of SSH/debug-pod access. This is"
+  md "what Kubernetes has committed to the node, not necessarily what's actually"
+  md "being used - see \"Per-node OS-level metrics\" below for measured usage"
+  md "where available._"
+  md ""
+  md "| Node | Allocatable CPU | Requested CPU | CPU % | Allocatable Mem | Requested Mem | Mem % | Pods |"
+  md "| --- | --- | --- | --- | --- | --- | --- | --- |"
+  local i node alloc_cpu_m alloc_mem_mi req_cpu_m req_mem_mi pod_count alloc_cpu_pct alloc_mem_pct
+  for i in "${!NODE_NAMES[@]}"; do
+    node="${NODE_NAMES[$i]}"
+    alloc_cpu_m="$(to_millicores "${NODE_CPU_ALLOC[$i]}")"
+    alloc_mem_mi="$(to_mib "${NODE_MEM_ALLOC[$i]}")"
+    req_cpu_m="${NODE_ALLOC_REQ_CPU_M[$node]:-0}"
+    req_mem_mi="${NODE_ALLOC_REQ_MEM_MI[$node]:-0}"
+    pod_count="${NODE_ALLOC_POD_COUNT[$node]:-0}"
+    alloc_cpu_pct="$(awk -v a="$req_cpu_m" -v b="$alloc_cpu_m" 'BEGIN{ if (b>0) printf "%.0f", (a/b)*100; else print "NA" }')"
+    alloc_mem_pct="$(awk -v a="$req_mem_mi" -v b="$alloc_mem_mi" 'BEGIN{ if (b>0) printf "%.0f", (a/b)*100; else print "NA" }')"
+    report "  $(printf '%-20s' "$node") allocatable $(( alloc_cpu_m/1000 ))cpu/$(( alloc_mem_mi/1024 ))GiB - requested ${req_cpu_m}m ($(colourize_pct "$alloc_cpu_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT")) / $(( req_mem_mi/1024 ))GiB ($(colourize_pct "$alloc_mem_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT")) - ${pod_count} pods"
+    md "| ${node} | $(( alloc_cpu_m / 1000 )) cores | ${req_cpu_m}m | ${alloc_cpu_pct}% | $(( alloc_mem_mi / 1024 )) GiB | ${req_mem_mi} MiB | ${alloc_mem_pct}% | ${pod_count} |"
+  done
+
   if [[ -n "$CLUSTER_TOP_PODS" ]]; then
     report ""
     report "--- Top pods by CPU/memory (kubectl top pods -A) ----------------------"
@@ -1481,8 +1620,13 @@ main() {
   report "--- Per-node OS-level metrics ------------------------------------------"
   if [[ "$COLLECT_VIA_DEBUG_POD" -eq 1 ]]; then
     if ! check_debug_pod_permissions; then
-      log_err "Disabling --debug-pod for this run due to missing permissions (see above); falling back to SSH/kubectl-only metrics."
       COLLECT_VIA_DEBUG_POD=0
+      if [[ "$SKIP_SSH" -eq 0 ]] && command -v ssh >/dev/null 2>&1; then
+        log_err "Disabling --debug-pod for this run due to missing permissions (see above); falling back to SSH for per-node metrics."
+      else
+        log_err "Disabling --debug-pod for this run due to missing permissions (see above); 'ssh' is also unavailable here, falling back to kubectl/node-description metrics only."
+        SKIP_SSH=1
+      fi
     else
       log_ok "Debug-pod RBAC check passed (create/exec/delete pods in namespace '${DEBUG_POD_NAMESPACE}')."
     fi

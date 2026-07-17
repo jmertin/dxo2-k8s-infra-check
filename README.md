@@ -42,25 +42,23 @@ so it can never impact it:
 - No synthetic benchmark is ever run (no `fio`, `dd`, `iperf`, and
   specifically **not** the DX O2 installer's own `dxi-fio-*` NFS load
   test tools).
-- By default, no Pod/DaemonSet/Job is ever deployed on the cluster - SSH
-  is the default collection path and never touches the scheduler at all.
 - No package is ever installed and no file is ever written on any node,
-  in either collection mode.
+  in any collection mode.
 - Every remote command is a standard, low-overhead, read-only OS
   monitoring utility (`uptime`, `free`, `df`, `vmstat`, `mpstat`,
   `iostat`, `nfsiostat`, `journalctl -k`), sampled a handful of times
   over a couple of seconds.
+- Three collection tiers, tried in order, each falling back to the next
+  automatically if unavailable - see below for all three.
 
-#### `--debug-pod`: an SSH-free alternative
+#### Tier 1 (default): `--debug-pod` - no SSH needed at all
 
-If SSH access to nodes isn't available or granted (a real scenario this
-tool hit - see `DXO2-LESSONS-LEARNED.md`/`CHANGELOG.md`), `--debug-pod`
-collects the same OS-level metrics via a temporary `busybox` Pod per node
-instead - the same image and general approach (`kubectl debug node
+OS-level metrics are collected **by default** via a temporary `busybox`
+Pod per node - the same image and general approach (`kubectl debug node
 --image=busybox`) the DX O2 installer's own NFS-checker tooling already
-uses, so the image is often already cached on every node. This is the one
-exception to "no Pod is ever deployed", so it's opt-in and deliberately
-constrained:
+uses, so the image is often already cached on every node. Root SSH is
+commonly locked down on production clusters, and this needs none at all -
+just `kubectl`. It's deliberately constrained:
 
 - **Non-privileged**: no extra Linux capabilities, `allowPrivilegeEscalation: false`.
 - **Read-only against the host**: the host's `/` is mounted at `/host`
@@ -72,13 +70,13 @@ constrained:
   exit - even on error or Ctrl-C - the same way the SSH ControlMaster
   socket directory already is. `activeDeadlineSeconds` on the Pod itself
   is a second safety net independent of this script's own cleanup.
-- **Permissions checked upfront**: `--debug-pod` needs `create`/`exec`/
-  `delete` on Pods (unlike the rest of this tool, which only ever needs
-  `get`) - this is verified once via the standard, read-only `kubectl
-  auth can-i` self-check before touching any node, so a missing
-  permission is diagnosed clearly in one place instead of as N confusing
-  per-node failures; the run falls back to SSH/kubectl-only metrics if
-  the check fails.
+- **Permissions checked upfront**: this needs `create`/`exec`/`delete` on
+  Pods (unlike the rest of this tool, which only ever needs `get`) - this
+  is verified once via the standard, read-only `kubectl auth can-i`
+  self-check before touching any node, so a missing permission is
+  diagnosed clearly in one place instead of as N confusing per-node
+  failures; the run falls back to Tier 2 (SSH) automatically if the
+  check fails.
 - Only applies to actual cluster nodes - the dedicated NFS storage host
   (not a cluster member) always uses SSH/local collection regardless.
 - busybox lacks `vmstat`/`mpstat`/`iostat`/`sysstat` entirely, so CPU
@@ -89,6 +87,37 @@ constrained:
   only (`df /host`); other separately-mounted host filesystems aren't
   visible this way, since the probe Pod doesn't share the host's mount
   namespace.
+- The image is configurable (`DEBUG_POD_IMAGE` in the config file, or
+  `--debug-pod-image`) for air-gapped clusters that can't pull from
+  Docker Hub - point it at your internal registry's busybox mirror.
+
+Pass `--ssh` to use Tier 2 instead of the default.
+
+#### Tier 2: SSH
+
+The original collection method - still fully supported, just no longer
+the default. **Root is not required**: it defaults to whoever runs the
+script, and almost everything collected (`uptime`, `free`, `df`,
+`vmstat`, `mpstat`, `iostat`, NFS mount stats) works as any regular user;
+only the kernel hung-task/OOM check needs root or `systemd-journal`/`adm`
+group membership, and degrades to `NA` (never a misleading `0`) without
+it. Nodes that resolve to the machine the script is already running on
+(a colocated bastion/NFS host, for example) are collected directly, with
+no SSH hop at all.
+
+#### Tier 3: node-description / pod-allocation fallback
+
+If neither Tier 1 nor Tier 2 works for a node, CPU/Memory/Storage figures
+fall back to what the node's own Kubernetes description already offers,
+for free, via `kubectl` alone: allocatable capacity, and the sum of what
+pods scheduled on that node currently **request** (see "Per-node
+allocated pod resources" below). This is **not measured OS usage** - it's
+what Kubernetes has committed to the node, which can differ from actual
+usage - and it's always clearly labelled as such (`metrics_source` column
+in `nodes.csv`, an `(allocated by pods, NOT measured)` note in the
+console/`summary.txt`/`summary.md` output, and a distinct `alloc` label
+on the node-map card) rather than silently shown as if it were measured,
+or left as an unhelpful blank.
 
 ### Cluster node map
 
@@ -100,7 +129,7 @@ Every run ends with a plain-ASCII, at-a-glance layout of the cluster, e.g.:
 | CPU   [#-----------]   8%| | CPU   [#-----------]   5%| | CPU   [#-----------]   9%|
 | MEM   [##----------]  18%| | MEM   [#-----------]   8%| | MEM   [###---------]  24%|
 | DISK  [##########--]  84%| | DISK  [##########--]  84%| | DISK  [#####-------]  45%|
-| steal:0%    ssh:ok       | | steal:0%    ssh:ok       | | steal:0%    ssh:ok       |
+| steal:0%    debug-pod    | | steal:0%    debug-pod    | | steal:0%    debug-pod    |
 +--------------------------+ +--------------------------+ +--------------------------+
 ```
 
@@ -109,30 +138,34 @@ capacity, coloured green/yellow/red using the same thresholds as the rest
 of the report. Deliberately plain 7-bit ASCII (`+ - | #`), not Unicode
 box/block characters, so column alignment can't be thrown off by locale or
 font - and no colour codes reach `summary.md`, only `summary.txt`/console.
+The footer label (`debug-pod`/`ssh:ok`/`local`/`alloc`/`ssh:n/a`) always
+shows which of the three tiers actually produced that card's numbers.
 
 ### How it works
 
 1. Auto-discovers cluster nodes via `kubectl get nodes` - no IP address is
    ever hard-coded. You supply one entry-point host (the API
    server/VIP/bastion) as the first argument; it's used to sanity-check
-   your kubeconfig and as an SSH jump-host fallback.
+   your kubeconfig and as an SSH jump-host fallback (Tier 2 only).
 2. Auto-discovers the NFS backend(s) in use from `PersistentVolume`
    specs.
 3. Pulls cluster-level utilization from `kubectl top` (metrics-server).
-4. Optionally SSHes into every discovered node (and any dedicated NFS
-   storage host) to collect OS-level detail that `kubectl` cannot see:
-   load average, memory, disk usage, disk I/O (`iostat`), NFS I/O
-   (`nfsiostat`), CPU steal time (`vmstat`), and recent kernel
-   hung-task/OOM log lines. SSH is entirely optional (`--skip-ssh`) - the
-   tool degrades gracefully to kubectl-only figures without it. Nodes
-   that resolve to the machine the script is already running on (a
-   colocated bastion/NFS host, for example) are collected directly, with
-   no SSH hop at all. `--debug-pod` (see above) collects the same
-   OS-level detail via a temporary Pod instead of SSH.
-5. Renders an ASCII "cluster node map" - one fixed-width box per host with
-   CPU/Mem/Disk usage bars, CPU steal% and SSH reachability, several per
-   row - for a one-glance view of the whole cluster's layout and load.
-6. Writes a Markdown summary (`summary.md` - renders cleanly everywhere,
+4. Collects the sum of pod resource **requests** per node (a single
+   `kubectl get pods --all-namespaces` call) - always available,
+   regardless of the other tiers; see "Per-node allocated pod resources"
+   in the report.
+5. Collects OS-level detail per node (and any dedicated NFS storage
+   host) that `kubectl` alone can't see - load average, memory, disk
+   usage, disk I/O, NFS I/O, CPU steal time, recent kernel hung-task/OOM
+   log lines - via Tier 1 (debug-pod, default), falling back to Tier 2
+   (SSH, `--ssh`), falling back to Tier 3 (the node-description/
+   allocation data from step 4) if neither works. `--skip-ssh` disables
+   Tiers 1 and 2 entirely, going straight to kubectl/Tier 3 data.
+6. Renders an ASCII "cluster node map" - one fixed-width box per host with
+   CPU/Mem/Disk usage bars, CPU steal% and which tier produced the data,
+   several per row - for a one-glance view of the whole cluster's layout
+   and load.
+7. Writes a Markdown summary (`summary.md` - renders cleanly everywhere,
    including plain-text viewers on Windows, unlike the colourized
    `summary.txt`/terminal output), a CSV (for trending across repeated
    runs as agents are added), and full raw per-host output.
@@ -141,24 +174,25 @@ font - and no colour codes reach `summary.md`, only `summary.txt`/console.
 
 - `kubectl`, configured against the target cluster, on the machine
   running this script.
-- Optional: `ssh` with existing key-based access to the nodes, for the
-  OS-level metrics. **Root is not required** - it defaults to whoever
-  runs the script, and almost everything collected (`uptime`, `free`,
-  `df`, `vmstat`, `mpstat`, `iostat`, NFS mount stats) works as any
-  regular user; only the kernel hung-task/OOM check needs root or
+- Permission to create/exec/delete Pods in the target namespace, for the
+  default Tier 1 (`--debug-pod`) collection (checked upfront - see
+  above). Falls back automatically to Tier 2/3 if missing.
+- Optional: `ssh` with existing key-based access to the nodes, for Tier 2
+  (`--ssh`). **Root is not required** - it defaults to whoever runs the
+  script, and almost everything collected (`uptime`, `free`, `df`,
+  `vmstat`, `mpstat`, `iostat`, NFS mount stats) works as any regular
+  user; only the kernel hung-task/OOM check needs root or
   `systemd-journal`/`adm` group membership, and degrades to `NA` (never
   a misleading `0`) without it. Missing/optional remote tools (`sysstat`,
   `nfs-utils`, etc.) are detected and reported per host - the script
   never installs anything, on the local machine or on any node.
-- Optional: for `--debug-pod`, permission to create/exec/delete Pods in
-  the target namespace (checked upfront - see above) instead of SSH.
 
 ### Usage
 
 ```sh
 cp dxo2_infra_eval.conf.example dxo2_infra_eval.conf   # optional, adjust as needed
-./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> [options]
-./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> --debug-pod   # SSH-free alternative
+./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip>            # debug-pod, no SSH needed (default)
+./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> --ssh      # use SSH instead
 ./dxo2_infra_eval.sh --help
 ```
 
@@ -172,7 +206,11 @@ a schedule the cluster operator sets up) and compare `nodes.csv` across
 runs. Some figures (NFS RTT, iostat `%util`) are parsed best-effort from
 tool output whose exact column layout varies by OS/package version -
 always cross-check the full raw output under `raw/<host>.log` before
-drawing conclusions.
+drawing conclusions. Always check the `metrics_source` column in
+`nodes.csv` (`measured`/`allocated`/`unavailable`) before comparing
+CPU/Mem/Disk figures across nodes or runs - a Tier 3 (`allocated`) row is
+what pods have *requested*, not what the host is actually using, and
+mixing the two without checking the source will give a distorted picture.
 
 ## dxo2_services_check.sh
 

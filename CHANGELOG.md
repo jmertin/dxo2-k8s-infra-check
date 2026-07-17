@@ -243,3 +243,60 @@ default. Also re-verified the busybox probe's equivalent path standalone
 under `dash` with a fake permission-denied `dmesg`. Updated
 `dxo2_infra_eval.conf.example`, `README.md` and `QUICKSTART.md` to state
 plainly that root is not required and explain the one real exception.
+
+2026-07-17 @ 13:05 - Made `--debug-pod` the default collection method,
+added a third node-description/pod-allocation fallback tier, and fixed
+two latent unit-conversion bugs surfaced while building it.
+
+- `COLLECT_VIA_DEBUG_POD` now defaults to `1`; added `--ssh` to opt back
+  into SSH for a run. `check_prerequisites()`'s "ssh not found" early-out
+  only fires for `--ssh` mode now - debug-pod needs no local ssh binary
+  at all. The RBAC-fallback point in `main()` also now checks for a
+  missing `ssh` binary and skips straight to Tier 3 (see below) instead
+  of attempting per-node SSH connections that would only ever fail with
+  "command not found".
+- `DEBUG_POD_IMAGE` (already configurable, just not obviously so) is now
+  documented prominently in `dxo2_infra_eval.conf.example` with a
+  concrete private-registry example, since air-gapped clusters can't
+  necessarily pull plain `busybox` from Docker Hub.
+- Added a third collection tier: when neither debug-pod nor SSH works for
+  a node, CPU/Mem/Storage now fall back to the node's own Kubernetes
+  description via `kubectl` alone - allocatable capacity, and the sum of
+  what pods scheduled there currently *request* - instead of blank `NA`.
+  Added `collect_pod_resource_totals()` (one `kubectl get pods
+  --all-namespaces` call, grouping container resource requests by
+  `spec.nodeName`) and extended `discover_nodes()` to also capture
+  ephemeral-storage capacity/allocatable, plus by-name lookup maps for
+  convenient access from the fallback code.
+- Added a "Per-node allocated pod resources" report section (always
+  populated, independent of the other tiers) showing this same data
+  per node with pod counts.
+- New `metrics_source` column in `nodes.csv` (`measured`/`allocated`/
+  `unavailable`) and a new `alloc` node-map/`ssh_mode` label, so a
+  Tier 3 value is never mistaken for a real OS measurement - the
+  console/`summary.txt`/`summary.md` output spells out "(allocated by
+  pods, NOT measured)" too. Renamed `os_cpu_used_pct`/`os_mem_used_pct`/
+  `disk_max_used_pct` to `cpu_used_pct`/`mem_used_pct`/`disk_used_pct`
+  since the values are no longer exclusively OS-sourced.
+- Fixed `to_millicores()`: `${v%%.*}`-style integer truncation silently
+  rounded decimal core requests like `"0.5"` down to `0` millicores.
+  Node capacity/allocatable never uses decimal notation so this never
+  showed up before, but pod resource *requests* commonly do.
+- Fixed `to_mib()`: it only understood `Ki`/`Mi`/`Gi` suffixes (always
+  true for node capacity/allocatable) and would pass anything else
+  through unconverted, which crashes bash arithmetic once summed. Pod
+  requests can legitimately use decimal-SI units (`M`/`G`) or plain
+  bytes, both now handled (and made to degrade to `0` rather than
+  crash on anything still unrecognised).
+- Made the disk-usage percentage fallback also cover ephemeral-storage
+  requests, since the user asked for CPU, Memory, **and** Storage to get
+  the node-description treatment, not just the first two.
+
+Verified: both unit-conversion fixes against a battery of realistic
+pod-request formats; the full three-tier fallback chain end to end
+(RBAC-denied + `--skip-ssh` forcing Tier 3, with hand-calculated
+expected percentages matching exactly); a successful debug-pod run with
+metrics-server also available, confirming the new `nodes.csv` schema and
+node map together; and `--debug-pod-image` threading through correctly
+from both the CLI flag and the config file into the actual created Pod
+manifest.
