@@ -7,8 +7,8 @@
    place, since that's usually where cluster administration is already
    done from.
 
-2. (Optional) Copy the config template and adjust the SSH user if it's
-   not `root`:
+2. (Optional) Copy the config template if you want to override any
+   defaults:
 
    ```sh
    cp dxo2_infra_eval.conf.example dxo2_infra_eval.conf
@@ -21,9 +21,17 @@
    ```
 
 4. Once that looks right, run the full collection (adds SSH-based OS-level
-   metrics per node):
+   metrics per node). SSH defaults to whoever runs the script - **root
+   is not required**, and almost everything collected works as any
+   regular user (see README.md for the one exception: kernel hung-task/
+   OOM detection, which just needs root or `systemd-journal`/`adm` group
+   membership and degrades gracefully without it). Only pass `-u` if the
+   account with cluster-wide key access differs from whoever is running
+   the script:
 
    ```sh
+   ./dxo2_infra_eval.sh <your-api-server-or-bastion-fqdn-or-ip>
+   # or, if a different account has the cluster-wide SSH key:
    ./dxo2_infra_eval.sh <your-api-server-or-bastion-fqdn-or-ip> -u <ssh-user>
    ```
 

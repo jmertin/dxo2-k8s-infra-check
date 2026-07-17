@@ -65,7 +65,16 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
 readonly RUN_TS="$(date +%Y%m%d_%H%M%S)"
 
-SSH_USER="root"
+# Defaults to whoever is running this script, NOT root: root SSH is
+# commonly locked down on hardened/production clusters, and it isn't
+# actually needed for almost anything this tool collects (uptime, free,
+# df, vmstat, mpstat, iostat, NFS mount stats all work as any regular
+# user) - only the kernel hung-task/OOM check (journalctl -k / dmesg)
+# needs elevated access (root, or systemd-journal/adm group membership),
+# and even that degrades gracefully without it. Override with -u/
+# --ssh-user if the account with cluster-wide key access differs from
+# whoever is running this script (e.g. a dedicated ops/monitoring user).
+SSH_USER="$(id -un 2>/dev/null || echo root)"
 SSH_KEY=""
 SSH_DOMAIN=""
 SAMPLE_SECONDS=2
@@ -874,23 +883,41 @@ else
   echo "MISSING: 'nfsstat' (nfs-utils package)"
 fi
 
-echo "###HUNGTASK###"
+# Fetched once and reused for both the hung-task and OOM checks below, so
+# a permission problem is only diagnosed (and only costs one extra
+# command) once, not twice. Distinguishing "couldn't read it" from
+# "read it, found nothing" matters: without root or systemd-journal/adm
+# group membership, journalctl/dmesg commonly emit a warning rather than
+# failing outright (e.g. "not seeing messages from other users"), which
+# would otherwise silently look identical to a genuinely quiet system.
+KLOG=""; KLOG_STATE="ok"
 if command -v journalctl >/dev/null 2>&1; then
-  journalctl -k --since "-2 hour" 2>/dev/null | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10
+  KLOG="$(journalctl -k --since "-2 hour" 2>&1)"
+  if printf '%s' "$KLOG" | grep -qiE 'permission denied|access denied|not permitted|not seeing messages|no journal files'; then
+    KLOG_STATE="denied"
+  fi
 elif command -v dmesg >/dev/null 2>&1; then
-  dmesg 2>/dev/null | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10
+  KLOG="$(dmesg 2>&1)"
+  if printf '%s' "$KLOG" | grep -qiE 'permission denied|access denied|not permitted'; then
+    KLOG_STATE="denied"
+  fi
 else
-  echo "MISSING: 'journalctl' and 'dmesg' - kernel stall detection unavailable on this host"
+  KLOG_STATE="missing"
 fi
 
+echo "###HUNGTASK###"
+case "$KLOG_STATE" in
+  missing) echo "MISSING: 'journalctl' and 'dmesg' - kernel stall detection unavailable on this host" ;;
+  denied)  echo "MISSING: kernel log present but not readable by this user (needs root or systemd-journal/adm group membership) - kernel stall detection unavailable" ;;
+  *)       printf '%s\n' "$KLOG" | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10 ;;
+esac
+
 echo "###OOM###"
-if command -v journalctl >/dev/null 2>&1; then
-  journalctl -k --since "-2 hour" 2>/dev/null | grep -i 'oom-kill' | tail -n 10
-elif command -v dmesg >/dev/null 2>&1; then
-  dmesg 2>/dev/null | grep -i 'oom-kill' | tail -n 10
-else
-  echo "MISSING: 'journalctl' and 'dmesg' - OOM detection unavailable on this host"
-fi
+case "$KLOG_STATE" in
+  missing) echo "MISSING: 'journalctl' and 'dmesg' - OOM detection unavailable on this host" ;;
+  denied)  echo "MISSING: kernel log present but not readable by this user (needs root or systemd-journal/adm group membership) - OOM detection unavailable" ;;
+  *)       printf '%s\n' "$KLOG" | grep -i 'oom-kill' | tail -n 10 ;;
+esac
 
 echo "###END###"
 REMOTE_SCRIPT
@@ -986,19 +1013,34 @@ true
 echo "###NFSIOSTAT_MISSING###"
 echo "###NFSSTAT_MISSING###"
 
-echo "###HUNGTASK###"
+# Fetched once and reused for both checks below (see the equivalent
+# comment in build_remote_probe()) - all capabilities are dropped on this
+# Pod for safety, so dmesg commonly exists (busybox bundles it) but is
+# denied at the syscall level; that's a real "couldn't check", distinct
+# from a genuinely quiet system, and worth saying so rather than a bare 0.
+KLOG=""; KLOG_STATE="ok"
 if command -v dmesg >/dev/null 2>&1; then
-  dmesg 2>/dev/null | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10
+  KLOG="$(dmesg 2>&1)"
+  if printf '%s' "$KLOG" | grep -qiE 'permission denied|access denied|not permitted'; then
+    KLOG_STATE="denied"
+  fi
 else
-  echo "MISSING: 'dmesg' not available/permitted in this image"
+  KLOG_STATE="missing"
 fi
 
+echo "###HUNGTASK###"
+case "$KLOG_STATE" in
+  missing) echo "MISSING: 'dmesg' not available in this image" ;;
+  denied)  echo "MISSING: dmesg present but denied (this Pod drops all capabilities, including CAP_SYSLOG) - kernel stall detection unavailable" ;;
+  *)       printf '%s\n' "$KLOG" | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10 ;;
+esac
+
 echo "###OOM###"
-if command -v dmesg >/dev/null 2>&1; then
-  dmesg 2>/dev/null | grep -i 'oom-kill' | tail -n 10
-else
-  echo "MISSING: 'dmesg' not available/permitted in this image"
-fi
+case "$KLOG_STATE" in
+  missing) echo "MISSING: 'dmesg' not available in this image" ;;
+  denied)  echo "MISSING: dmesg present but denied (this Pod drops all capabilities, including CAP_SYSLOG) - OOM detection unavailable" ;;
+  *)       printf '%s\n' "$KLOG" | grep -i 'oom-kill' | tail -n 10 ;;
+esac
 
 echo "###END###"
 DEBUG_POD_SCRIPT
@@ -1304,6 +1346,16 @@ collect_host_metrics() {
 
   hung_n="$(parse_section "$raw" HUNGTASK | grep -vc '^MISSING:' || true)"
   oom_n="$(parse_section "$raw" OOM | grep -vc '^MISSING:' || true)"
+  # "0" legitimately means either "checked, found nothing" or "couldn't
+  # check at all" (missing tool, or - commonly for a non-root user without
+  # systemd-journal/adm group membership - permission denied); the raw
+  # probe distinguishes these with a "MISSING: ..." line, so surface that
+  # here as NA rather than a possibly-reassuring "0".
+  if parse_section "$raw" HUNGTASK | grep -q '^MISSING:'; then
+    log_warn "Host ${name}: kernel hung-task/OOM detection unavailable - $(parse_section "$raw" HUNGTASK | grep '^MISSING:' | head -n1 | sed 's/^MISSING: //')"
+    hung_n="NA"
+    oom_n="NA"
+  fi
 
   write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg},${cpu_used_pct},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},${ssh_mode}"
 
@@ -1312,10 +1364,10 @@ collect_host_metrics() {
   if [[ "$steal_pct" != "NA" ]] && awk -v v="$steal_pct" -v w="$STEAL_WARN_PCT" 'BEGIN{exit !(v>=w)}'; then
     log_warn "Host ${name}: CPU steal time is ${steal_pct}% - this is the classic sign of ESX/hypervisor contention under sustained load."
   fi
-  if [[ "$hung_n" -gt 0 ]]; then
+  if [[ "$hung_n" =~ ^[0-9]+$ ]] && [[ "$hung_n" -gt 0 ]]; then
     log_warn "Host ${name}: ${hung_n} kernel hung-task / NFS-not-responding log line(s) in the last 2 hours - see ${RAW_DIR}/${name}.log"
   fi
-  if [[ "$oom_n" -gt 0 ]]; then
+  if [[ "$oom_n" =~ ^[0-9]+$ ]] && [[ "$oom_n" -gt 0 ]]; then
     log_warn "Host ${name}: ${oom_n} OOM-killer event(s) in the last 2 hours - see ${RAW_DIR}/${name}.log"
   fi
 }

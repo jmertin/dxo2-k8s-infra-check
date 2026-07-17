@@ -209,3 +209,37 @@ closer to busybox's `ash` than bash) against this machine's real
 `DEBUG_POD_TIMEOUT_SECONDS` to `dxo2_infra_eval.conf.example`; updated
 `README.md` and `QUICKSTART.md` with the full safety model and
 troubleshooting guidance.
+
+2026-07-17 @ 12:35 - The user asked whether root SSH access is actually
+required, correctly suspecting it usually isn't and often isn't even
+available on hardened clusters. Checked every command the SSH probe
+runs: `uptime`, `free`, `df`, `vmstat`, `mpstat`, `iostat`, NFS mount
+stats all work as any regular user - only `journalctl -k`/`dmesg` (the
+kernel hung-task/OOM check) need root or `systemd-journal`/`adm` group
+membership, and that already degraded gracefully.
+
+- `SSH_USER` now defaults to `$(id -un)` (whoever runs the script)
+  instead of a hard-coded `"root"`. `-u`/`--ssh-user` still overrides it
+  for a dedicated ops/monitoring account.
+- Refactored the hung-task/OOM check in both `build_remote_probe()`
+  (SSH) and `build_debug_pod_probe()` (busybox, where dropping all
+  capabilities has the same practical effect on `dmesg`) to fetch the
+  kernel log once and distinguish "checked, found nothing" from
+  "couldn't read it" (permission denied, or journalctl's common
+  non-fatal "not seeing messages from other users"/"no journal files"
+  hints) - the latter now surfaces as `NA` in `nodes.csv` and a one-time
+  `log_warn` explaining why, rather than a bare `0` that could be
+  misread as "confirmed healthy."
+- Guarded the `hung_n -gt 0`/`oom_n -gt 0` checks with a numeric regex
+  first, since `[[ "NA" -gt 0 ]]` would otherwise print a bash "integer
+  expression expected" error to stderr.
+
+Verified via a full integration run (through `collect_host_metrics()`'s
+real "local" collection path, using a fake `journalctl` that emits the
+common "No journal files were found." non-root hint) confirming
+`hung_task_events`/`oom_events` correctly show `NA` with a clear warning,
+and confirmed `id -un` (not root) is now genuinely what gets used by
+default. Also re-verified the busybox probe's equivalent path standalone
+under `dash` with a fake permission-denied `dmesg`. Updated
+`dxo2_infra_eval.conf.example`, `README.md` and `QUICKSTART.md` to state
+plainly that root is not required and explain the one real exception.

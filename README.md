@@ -142,7 +142,12 @@ font - and no colour codes reach `summary.md`, only `summary.txt`/console.
 - `kubectl`, configured against the target cluster, on the machine
   running this script.
 - Optional: `ssh` with existing key-based access to the nodes, for the
-  OS-level metrics. Missing/optional remote tools (`sysstat`,
+  OS-level metrics. **Root is not required** - it defaults to whoever
+  runs the script, and almost everything collected (`uptime`, `free`,
+  `df`, `vmstat`, `mpstat`, `iostat`, NFS mount stats) works as any
+  regular user; only the kernel hung-task/OOM check needs root or
+  `systemd-journal`/`adm` group membership, and degrades to `NA` (never
+  a misleading `0`) without it. Missing/optional remote tools (`sysstat`,
   `nfs-utils`, etc.) are detected and reported per host - the script
   never installs anything, on the local machine or on any node.
 - Optional: for `--debug-pod`, permission to create/exec/delete Pods in

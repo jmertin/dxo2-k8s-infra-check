@@ -14,9 +14,18 @@
 
 # SSH user used to connect to cluster nodes for OS-level metrics collection.
 # Must already have passwordless (key-based) SSH access to every node - this
-# script never prompts for, nor stores, a password. Many small/home-lab
-# clusters (e.g. k3s) use a regular sudo-capable user here instead of root.
-SSH_USER="root"
+# script never prompts for, nor stores, a password. Defaults to whoever
+# runs the script (not root) - root SSH is commonly locked down, and it
+# isn't actually needed for almost anything collected here (uptime, free,
+# df, vmstat, mpstat, iostat, NFS mount stats all work as any regular
+# user). Only the kernel hung-task/OOM check (journalctl -k / dmesg) needs
+# elevated access (root, or systemd-journal/adm group membership), and it
+# degrades gracefully (reports NA, not a misleading 0) without it. Set
+# this explicitly if the account with cluster-wide key access differs
+# from whoever runs the script (e.g. a dedicated ops/monitoring user).
+# Left commented out on purpose: an active SSH_USER="" here would
+# override the script's own smart default with a literal empty string.
+#SSH_USER="admin"
 
 # Path to a private key to use. Leave empty to rely on the default
 # ssh-agent / identity file.
