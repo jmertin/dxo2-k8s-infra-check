@@ -299,7 +299,7 @@ CSV_FILE="${REPORT_DIR}/nodes.csv"
 : >"$LOG_FILE"
 : >"$SUMMARY_FILE"
 : >"$MD_FILE"
-printf 'node,role,cpu_cap_cores,mem_cap_gb,kubectl_cpu_pct,kubectl_mem_pct,load_avg,os_mem_used_pct,disk_max_used_pct,iostat_max_util_pct,cpu_steal_pct,nfs_avg_rtt_ms,hung_task_events,oom_events,ssh_mode\n' >"$CSV_FILE"
+printf 'node,role,cpu_cap_cores,mem_cap_gb,kubectl_cpu_pct,kubectl_mem_pct,load_avg,os_cpu_used_pct,os_mem_used_pct,disk_max_used_pct,iostat_max_util_pct,cpu_steal_pct,nfs_avg_rtt_ms,hung_task_events,oom_events,ssh_mode\n' >"$CSV_FILE"
 
 report() {
   printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
@@ -835,6 +835,7 @@ render_node_card() {
   case "$ssh_mode" in
     direct-fqdn|direct-ip) ssh_label="ssh:ok"; ssh_colour="$C_GRN" ;;
     jump)                  ssh_label="ssh:jump"; ssh_colour="$C_GRN" ;;
+    local)                 ssh_label="local"; ssh_colour="$C_GRN" ;;
     *)                     ssh_label="ssh:n/a"; ssh_colour="$C_YEL" ;;
   esac
   steal_txt="steal:$(fmt_pct4 "$steal_pct" | sed 's/^ *//')"
@@ -859,7 +860,12 @@ render_ascii_node_map() {
   local -a card_text=()
   local line name role cpu mem disk steal ssh_mode is_header=1
 
-  while IFS=',' read -r name role _cpu_cap _mem_cap cpu mem _load _osmem disk _iostat steal _nfsrtt _hung _oom ssh_mode; do
+  # CPU/Mem bars deliberately read the OS-level columns (os_cpu_used_pct,
+  # os_mem_used_pct), not the kubectl-top ones - the latter need
+  # metrics-server, which plenty of real clusters don't have installed,
+  # and would leave every card's CPU/Mem blank even on hosts we have full
+  # OS-level data for. Disk/steal are already OS-level-only.
+  while IFS=',' read -r name role _cpu_cap _mem_cap _ktop_cpu _ktop_mem _load cpu mem disk _iostat steal _nfsrtt _hung _oom ssh_mode; do
     if [[ "$is_header" -eq 1 ]]; then is_header=0; continue; fi
     [[ -z "$name" ]] && continue
     card_text+=("$(render_node_card "$name" "$role" "$cpu" "$mem" "$disk" "$steal" "$ssh_mode")")
@@ -904,7 +910,7 @@ collect_host_metrics() {
   if [[ "$SKIP_SSH" -eq 1 || "$ssh_mode" == "none" ]]; then
     log_warn "Host ${name} (${ip}): SSH not available - recording kubectl-derived metrics only."
     printf 'SSH not attempted or not reachable for %s (%s)\n' "$name" "$ip" >"${RAW_DIR}/${name}.log"
-    write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},NA,NA,NA,NA,NA,NA,NA,NA,unreachable"
+    write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},NA,NA,NA,NA,NA,NA,NA,NA,NA,unreachable"
     report "  ${name} (${role}): SSH unavailable - kubectl-only. cpu=${KTOP_CPU_PCT[$name]:-NA}% mem=${KTOP_MEM_PCT[$name]:-NA}%"
     return
   fi
@@ -919,7 +925,7 @@ collect_host_metrics() {
   fi
   printf '%s\n' "$raw" >"${RAW_DIR}/${name}.log"
 
-  local loadavg mem_total mem_avail mem_used_pct disk_max_pct steal_pct nfs_rtt hung_n oom_n iostat_max_util
+  local loadavg mem_total mem_avail mem_used_pct cpu_used_pct disk_max_pct steal_pct nfs_rtt hung_n oom_n iostat_max_util
 
   loadavg="$(parse_section "$raw" UPTIME | awk -F'load average:' '{print $2}' | sed 's/^ *//')"
   [[ -z "$loadavg" ]] && loadavg="NA"
@@ -938,16 +944,28 @@ collect_host_metrics() {
   disk_max_pct="$(parse_section "$raw" DF | awk 'NR>1 {gsub("%","",$6); if ($6+0>m) m=$6+0} END{if (m=="") print "NA"; else print m+0}')"
   [[ -z "$disk_max_pct" ]] && disk_max_pct="NA"
 
-  # Locate the "st" (steal%) column by its position in vmstat's own header
-  # line rather than assuming it is the last field - newer procps-ng builds
-  # append a "gu" (guest%) column after "st", which would otherwise make a
-  # fixed $NF silently report guest time instead of steal time here.
+  # Both of these locate their column by position in vmstat's own header
+  # line rather than assuming a fixed index - newer procps-ng builds append
+  # a "gu" (guest%) column after "st", which would otherwise make a fixed
+  # $NF silently report guest time instead of steal time here.
   steal_pct="$(parse_section "$raw" VMSTAT | awk '
     /^[[:space:]]*r[[:space:]]+b[[:space:]]+swpd/ { for (i=1;i<=NF;i++) if ($i=="st") stcol=i; next }
     stcol && $1 ~ /^[0-9]+$/ { st=$(stcol) }
     END { if (st=="") print "NA"; else print st+0 }
   ')"
   [[ -z "$steal_pct" ]] && steal_pct="NA"
+
+  # Overall CPU busy% (100 - idle%) from vmstat - this is what actually
+  # drives the node map's CPU bar. kubectl-derived cpu% (KTOP_CPU_PCT,
+  # still recorded separately below) requires metrics-server, which many
+  # real clusters simply don't have installed; this OS-level figure works
+  # regardless, the same way disk_max_pct/steal_pct already do.
+  cpu_used_pct="$(parse_section "$raw" VMSTAT | awk '
+    /^[[:space:]]*r[[:space:]]+b[[:space:]]+swpd/ { for (i=1;i<=NF;i++) if ($i=="id") idcol=i; next }
+    idcol && $1 ~ /^[0-9]+$/ { id=$(idcol) }
+    END { if (id=="") print "NA"; else printf "%d", 100-id }
+  ')"
+  [[ -z "$cpu_used_pct" ]] && cpu_used_pct="NA"
 
   iostat_max_util="$(parse_section "$raw" IOSTAT | awk '$1 ~ /^(sd|nvme|vd|xvd|dm-)/ {u=$NF; if (u+0>m) m=u+0} END{if (m=="") print "NA"; else print m+0}')"
   [[ -z "$iostat_max_util" ]] && iostat_max_util="NA"
@@ -958,9 +976,9 @@ collect_host_metrics() {
   hung_n="$(parse_section "$raw" HUNGTASK | grep -vc '^MISSING:' || true)"
   oom_n="$(parse_section "$raw" OOM | grep -vc '^MISSING:' || true)"
 
-  write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},${ssh_mode}"
+  write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},${loadavg},${cpu_used_pct},${mem_used_pct},${disk_max_pct},${iostat_max_util},${steal_pct},${nfs_rtt},${hung_n},${oom_n},${ssh_mode}"
 
-  report "  ${name} (${role}) load_avg=${loadavg} mem=$(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk_max=$(colourize_pct "$disk_max_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT") io_util_max=$(colourize_pct "$iostat_max_util" 70 90) cpu_steal=$(colourize_pct "$steal_pct" "$STEAL_WARN_PCT" "$STEAL_CRIT_PCT") nfs_rtt=${nfs_rtt}ms hung_task_lines=${hung_n} oom_lines=${oom_n}"
+  report "  ${name} (${role}) load_avg=${loadavg} cpu=$(colourize_pct "$cpu_used_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") mem=$(colourize_pct "$mem_used_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk_max=$(colourize_pct "$disk_max_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT") io_util_max=$(colourize_pct "$iostat_max_util" 70 90) cpu_steal=$(colourize_pct "$steal_pct" "$STEAL_WARN_PCT" "$STEAL_CRIT_PCT") nfs_rtt=${nfs_rtt}ms hung_task_lines=${hung_n} oom_lines=${oom_n}"
 
   if [[ "$steal_pct" != "NA" ]] && awk -v v="$steal_pct" -v w="$STEAL_WARN_PCT" 'BEGIN{exit !(v>=w)}'; then
     log_warn "Host ${name}: CPU steal time is ${steal_pct}% - this is the classic sign of ESX/hypervisor contention under sustained load."

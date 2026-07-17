@@ -118,3 +118,33 @@ mocks: previously hung for the full 60s test timeout, now completes in
 ~50s (bounded by 9 × 5s ConnectTimeout for the genuinely-unreachable
 nodes) and correctly collects real local data - load average, memory,
 disk usage, steal time - for the colocated host.
+
+2026-07-17 @ 11:40 - The user then supplied the report directory from a
+run with the above fixes applied. The colocated NFS/bastion host no
+longer hung, and its raw log had real `free`/`df`/`vmstat` output - but
+its node-map card still showed CPU and Mem as blank/`n/a`, same as the
+genuinely-unreachable nodes. Root cause: the node map's CPU/Mem bars read
+`kubectl_cpu_pct`/`kubectl_mem_pct` (from `kubectl top`), which is `NA`
+cluster-wide since this cluster has no metrics-server - even for the one
+host with full OS-level data sitting unused in the same CSV row. There
+was also no OS-level CPU utilization figure at all (only steal%, never
+overall busy%).
+
+- Added an `os_cpu_used_pct` column (100 - vmstat's `id`/idle%, located
+  by header position the same way `steal_pct` already is, so it isn't
+  thrown off by procps-ng version differences) - new `nodes.csv` column
+  between `load_avg` and `os_mem_used_pct`.
+- Switched the node map's CPU/Mem bars to read `os_cpu_used_pct`/
+  `os_mem_used_pct` instead of the kubectl-top columns, matching how
+  Disk/steal already work: OS-level data collected directly on/via each
+  host, independent of metrics-server. `kubectl_cpu_pct`/`kubectl_mem_pct`
+  remain in the CSV as separate reference columns.
+- `render_node_card()`'s SSH-mode footer showed a yellow "ssh:n/a" for the
+  new "local" mode even when full real data was collected; now shows a
+  green "local" label.
+
+Validated the new `os_cpu_used_pct` parsing against the actual `vmstat`
+text captured in the user's dump (a slightly different column layout than
+earlier synthetic tests - no `gu` column on this system) before committing,
+and re-ran the full mixed local+unreachable-node scenario end to end to
+confirm the CSV, node map, and `summary.md` (still ANSI-clean) all agree.
