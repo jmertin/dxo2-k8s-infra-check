@@ -42,13 +42,53 @@ so it can never impact it:
 - No synthetic benchmark is ever run (no `fio`, `dd`, `iperf`, and
   specifically **not** the DX O2 installer's own `dxi-fio-*` NFS load
   test tools).
-- No Pod, DaemonSet or Job is ever deployed on the cluster (`kubectl debug
-  node` is deliberately not used, to avoid adding any scheduling load).
-- No package is ever installed and no file is ever written on any node.
+- By default, no Pod/DaemonSet/Job is ever deployed on the cluster - SSH
+  is the default collection path and never touches the scheduler at all.
+- No package is ever installed and no file is ever written on any node,
+  in either collection mode.
 - Every remote command is a standard, low-overhead, read-only OS
   monitoring utility (`uptime`, `free`, `df`, `vmstat`, `mpstat`,
   `iostat`, `nfsiostat`, `journalctl -k`), sampled a handful of times
   over a couple of seconds.
+
+#### `--debug-pod`: an SSH-free alternative
+
+If SSH access to nodes isn't available or granted (a real scenario this
+tool hit - see `DXO2-LESSONS-LEARNED.md`/`CHANGELOG.md`), `--debug-pod`
+collects the same OS-level metrics via a temporary `busybox` Pod per node
+instead - the same image and general approach (`kubectl debug node
+--image=busybox`) the DX O2 installer's own NFS-checker tooling already
+uses, so the image is often already cached on every node. This is the one
+exception to "no Pod is ever deployed", so it's opt-in and deliberately
+constrained:
+
+- **Non-privileged**: no extra Linux capabilities, `allowPrivilegeEscalation: false`.
+- **Read-only against the host**: the host's `/` is mounted at `/host`
+  with `readOnly: true` - the probe script only ever reads from it.
+- **Minimal footprint**: requests 10m CPU / 16Mi memory (limits 200m/64Mi),
+  a negligible addition even on a loaded production node.
+- **Guaranteed cleanup**: each Pod is deleted immediately after use, and
+  every created Pod is also tracked for a best-effort cleanup pass on
+  exit - even on error or Ctrl-C - the same way the SSH ControlMaster
+  socket directory already is. `activeDeadlineSeconds` on the Pod itself
+  is a second safety net independent of this script's own cleanup.
+- **Permissions checked upfront**: `--debug-pod` needs `create`/`exec`/
+  `delete` on Pods (unlike the rest of this tool, which only ever needs
+  `get`) - this is verified once via the standard, read-only `kubectl
+  auth can-i` self-check before touching any node, so a missing
+  permission is diagnosed clearly in one place instead of as N confusing
+  per-node failures; the run falls back to SSH/kubectl-only metrics if
+  the check fails.
+- Only applies to actual cluster nodes - the dedicated NFS storage host
+  (not a cluster member) always uses SSH/local collection regardless.
+- busybox lacks `vmstat`/`mpstat`/`iostat`/`sysstat` entirely, so CPU
+  and steal-time are computed directly from two `/proc/stat` samples
+  instead (the same numbers, just without those CLI tools) - honestly
+  labelled as such in the raw per-host log rather than faked to look
+  like `vmstat` output. Disk usage covers the host's root filesystem
+  only (`df /host`); other separately-mounted host filesystems aren't
+  visible this way, since the probe Pod doesn't share the host's mount
+  namespace.
 
 ### Cluster node map
 
@@ -84,7 +124,11 @@ font - and no colour codes reach `summary.md`, only `summary.txt`/console.
    load average, memory, disk usage, disk I/O (`iostat`), NFS I/O
    (`nfsiostat`), CPU steal time (`vmstat`), and recent kernel
    hung-task/OOM log lines. SSH is entirely optional (`--skip-ssh`) - the
-   tool degrades gracefully to kubectl-only figures without it.
+   tool degrades gracefully to kubectl-only figures without it. Nodes
+   that resolve to the machine the script is already running on (a
+   colocated bastion/NFS host, for example) are collected directly, with
+   no SSH hop at all. `--debug-pod` (see above) collects the same
+   OS-level detail via a temporary Pod instead of SSH.
 5. Renders an ASCII "cluster node map" - one fixed-width box per host with
    CPU/Mem/Disk usage bars, CPU steal% and SSH reachability, several per
    row - for a one-glance view of the whole cluster's layout and load.
@@ -101,12 +145,15 @@ font - and no colour codes reach `summary.md`, only `summary.txt`/console.
   OS-level metrics. Missing/optional remote tools (`sysstat`,
   `nfs-utils`, etc.) are detected and reported per host - the script
   never installs anything, on the local machine or on any node.
+- Optional: for `--debug-pod`, permission to create/exec/delete Pods in
+  the target namespace (checked upfront - see above) instead of SSH.
 
 ### Usage
 
 ```sh
 cp dxo2_infra_eval.conf.example dxo2_infra_eval.conf   # optional, adjust as needed
 ./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> [options]
+./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> --debug-pod   # SSH-free alternative
 ./dxo2_infra_eval.sh --help
 ```
 

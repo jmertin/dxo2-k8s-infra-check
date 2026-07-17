@@ -17,14 +17,23 @@
 #               against a live production cluster:
 #                 - No synthetic benchmark is ever run (no fio, dd, iperf,
 #                   the DX O2 installer's dxi-fio-* NFS load test, etc.)
-#                 - No Pod / DaemonSet / Job is ever deployed on the cluster
-#                   ("kubectl debug node" is intentionally NOT used).
-#                 - No package is ever installed and no configuration file
-#                   is ever written on any node.
-#                 - Every remote command is a standard, low-overhead OS
-#                   monitoring utility (uptime, free, df, vmstat, mpstat,
-#                   iostat, nfsiostat, journalctl -k) sampled a handful of
-#                   times over a couple of seconds.
+#                 - By default, no Pod/DaemonSet/Job is ever deployed and
+#                   no SSH command writes anything - only standard,
+#                   low-overhead OS monitoring utilities are run (uptime,
+#                   free, df, vmstat, mpstat, iostat, nfsiostat,
+#                   journalctl -k), sampled a handful of times.
+#                 - Optional --debug-pod mode (off by default) is the one
+#                   exception: it creates one short-lived, non-privileged
+#                   busybox Pod per node (read-only host-root mount, no
+#                   extra capabilities, ~200m CPU/64Mi memory request) as
+#                   an SSH-free alternative for the OS-level metrics -
+#                   useful when SSH access to nodes isn't available/
+#                   granted. Every created Pod is deleted immediately
+#                   after use and also tracked for best-effort cleanup on
+#                   exit (even on error/Ctrl-C), the same way the SSH
+#                   ControlMaster socket dir already is.
+#                 - No package is ever installed on any node, in either
+#                   mode.
 #
 # Requires:     bash 4+, kubectl (configured against the target cluster).
 #               Optional: ssh (key-based access to nodes - the script
@@ -66,6 +75,14 @@ KUBECONFIG_ARG=""
 NODE_FILTER=""
 OUTPUT_BASE_DIR="${SCRIPT_DIR}/dxo2_infra_eval_reports"
 CONFIG_FILE="${SCRIPT_DIR}/dxo2_infra_eval.conf"
+
+# --debug-pod: use a short-lived busybox Pod per node instead of SSH for
+# OS-level metrics. Off by default - SSH remains the default collection
+# path since it never touches the cluster scheduler at all.
+COLLECT_VIA_DEBUG_POD=0
+DEBUG_POD_IMAGE="busybox"
+DEBUG_POD_NAMESPACE="default"
+DEBUG_POD_TIMEOUT_SECONDS=60
 
 # Thresholds used only to colour the summary output - they never change
 # what is collected or how invasive the collection is.
@@ -168,13 +185,22 @@ Options:
                             wherever this script runs but per-node DNS names are
   -n, --nodes <list>        Comma separated list of node names to limit the scan to
       --skip-ssh            Do not attempt SSH; collect kubectl-derived metrics only
+      --debug-pod           Use a short-lived busybox Pod per node instead of SSH for
+                            OS-level metrics (see --debug-pod-image/-namespace below).
+                            Useful when SSH access to nodes isn't available. Each Pod
+                            is non-privileged, mounts the host root read-only, requests
+                            ~10m CPU/16Mi memory, and is deleted immediately after use.
+      --debug-pod-image <img>      Image to use for --debug-pod (default: ${DEBUG_POD_IMAGE})
+      --debug-pod-namespace <ns>   Namespace to create the probe Pod in (default: ${DEBUG_POD_NAMESPACE})
   -o, --output-dir <path>   Directory to write reports to (default: ${OUTPUT_BASE_DIR})
   -c, --config <path>       Config file to source (default: ${CONFIG_FILE})
   -h, --help                Show this help and exit
 
-Safety: this tool is READ-ONLY. It never runs a synthetic benchmark, never
-deploys a Pod/DaemonSet, never installs software and never writes to a
-node's disk. It only samples standard OS monitoring commands for a few
+Safety: this tool is READ-ONLY and never runs a synthetic benchmark or
+installs software. By default it never deploys a Pod/DaemonSet either -
+the one opt-in exception is --debug-pod (see above), which is still
+non-privileged, read-only against the host, minimal-footprint, and
+self-cleaning. It only samples standard OS monitoring commands for a few
 seconds per node to evaluate current CPU / memory / disk / NFS I/O load.
 EOF
 }
@@ -260,6 +286,9 @@ while [[ $# -gt 0 ]]; do
     -d|--ssh-domain) SSH_DOMAIN="${2:-}"; shift 2 ;;
     -n|--nodes) NODE_FILTER="${2:-}"; shift 2 ;;
     --skip-ssh) SKIP_SSH=1; shift ;;
+    --debug-pod) COLLECT_VIA_DEBUG_POD=1; shift ;;
+    --debug-pod-image) DEBUG_POD_IMAGE="${2:-}"; shift 2 ;;
+    --debug-pod-namespace) DEBUG_POD_NAMESPACE="${2:-}"; shift 2 ;;
     -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
     -c|--config) shift 2 ;; # already handled above
     -*)
@@ -484,7 +513,17 @@ to_mib() {
 # ---------------------------------------------------------------------------
 SSH_CONTROL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dxo2_infra_eval_ssh.XXXXXX")"
 cleanup_ssh_control() { rm -rf "$SSH_CONTROL_DIR" 2>/dev/null || true; }
-trap cleanup_ssh_control EXIT
+
+# Combined EXIT trap - also removes any debug Pods still tracked in
+# CREATED_DEBUG_PODS (see the debug-pod section below), even on error/
+# Ctrl-C. cleanup_debug_pods() is defined later in the file but that's
+# fine: this trap only actually runs at process exit, by which point the
+# whole script (including that definition) has already been sourced.
+cleanup_on_exit() {
+  cleanup_ssh_control
+  cleanup_debug_pods
+}
+trap cleanup_on_exit EXIT
 
 SSH_OPTS=(
   -o BatchMode=yes
@@ -615,6 +654,158 @@ remote_exec_script() {
 }
 
 # ---------------------------------------------------------------------------
+# --debug-pod plumbing: an SSH-free alternative for OS-level metrics on
+# actual Kubernetes nodes (NOT applicable to non-member hosts like a
+# dedicated NFS server - those still use SSH/local). Creates one minimal,
+# non-privileged busybox Pod per node, execs the probe script into it the
+# same way remote_exec_script() pipes a script over SSH stdin, then deletes
+# the Pod immediately. Every created Pod is also tracked in
+# CREATED_DEBUG_PODS for a best-effort cleanup pass on exit (see
+# cleanup_on_exit above) in case something goes wrong before the normal
+# per-pod delete runs.
+# ---------------------------------------------------------------------------
+declare -a CREATED_DEBUG_PODS=()
+
+cleanup_debug_pods() {
+  local p
+  for p in "${CREATED_DEBUG_PODS[@]:-}"; do
+    [[ -z "$p" ]] && continue
+    kube delete pod "$p" -n "$DEBUG_POD_NAMESPACE" --ignore-not-found --wait=false --grace-period=0 >/dev/null 2>&1 || true
+  done
+}
+
+# Kubernetes object names: lowercase alphanumeric + '-' only, no leading/
+# trailing '-'. Node names are already valid, so this is just a safety net.
+sanitize_pod_name() {
+  printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//'
+}
+
+# create_debug_pod <node> <pod_name> - minimal, non-privileged, read-only
+# probe Pod pinned to <node>. Tracked in CREATED_DEBUG_PODS before the
+# create call even completes, so a partial/failed create still gets a
+# best-effort delete attempt (harmless no-op via --ignore-not-found if it
+# never actually got created).
+create_debug_pod() {
+  local node="$1" pod_name="$2"
+  CREATED_DEBUG_PODS+=("$pod_name")
+  cat <<EOF | kube create -f - >/dev/null 2>&1
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${pod_name}
+  namespace: ${DEBUG_POD_NAMESPACE}
+  labels:
+    app: dxo2-infra-eval-probe
+spec:
+  nodeName: ${node}
+  restartPolicy: Never
+  hostPID: true
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 0
+  activeDeadlineSeconds: ${DEBUG_POD_TIMEOUT_SECONDS}
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: probe
+      image: ${DEBUG_POD_IMAGE}
+      command: ["sleep", "${DEBUG_POD_TIMEOUT_SECONDS}"]
+      resources:
+        requests:
+          cpu: "10m"
+          memory: "16Mi"
+        limits:
+          cpu: "200m"
+          memory: "64Mi"
+      securityContext:
+        allowPrivilegeEscalation: false
+        privileged: false
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: hostroot
+          mountPath: /host
+          readOnly: true
+  volumes:
+    - name: hostroot
+      hostPath:
+        path: /
+EOF
+}
+
+# wait_debug_pod_ready <pod_name> <timeout_seconds>
+wait_debug_pod_ready() {
+  local pod_name="$1" timeout="$2" waited=0 phase
+  while (( waited < timeout )); do
+    phase="$(kube get pod "$pod_name" -n "$DEBUG_POD_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+    [[ "$phase" == "Running" ]] && return 0
+    [[ "$phase" == "Failed" ]] && return 1
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+delete_debug_pod() {
+  local pod_name="$1" i
+  kube delete pod "$pod_name" -n "$DEBUG_POD_NAMESPACE" --ignore-not-found --wait=false --grace-period=0 >/dev/null 2>&1 || true
+  local -a remaining=()
+  for i in "${!CREATED_DEBUG_PODS[@]}"; do
+    [[ "${CREATED_DEBUG_PODS[$i]}" != "$pod_name" ]] && remaining+=("${CREATED_DEBUG_PODS[$i]}")
+  done
+  CREATED_DEBUG_PODS=("${remaining[@]:-}")
+}
+
+# check_debug_pod_permissions - unlike the rest of this tool (pure "get"),
+# --debug-pod needs create/exec/delete on pods in DEBUG_POD_NAMESPACE.
+# Checked once upfront via the standard, read-only "kubectl auth can-i"
+# self-check so a missing permission is diagnosed clearly in one place,
+# rather than as N confusing per-node "failed to create" warnings.
+check_debug_pod_permissions() {
+  local ns="$DEBUG_POD_NAMESPACE" ok=1
+  if ! kube auth can-i create pods -n "$ns" >/dev/null 2>&1; then
+    log_err "  -> Missing RBAC: cannot create pods in namespace '${ns}'."
+    ok=0
+  fi
+  if ! kube auth can-i create pods/exec -n "$ns" >/dev/null 2>&1; then
+    log_err "  -> Missing RBAC: cannot exec into pods in namespace '${ns}'."
+    ok=0
+  fi
+  if ! kube auth can-i delete pods -n "$ns" >/dev/null 2>&1; then
+    log_err "  -> Missing RBAC: cannot delete pods in namespace '${ns}' - any probe pod created would be left behind."
+    ok=0
+  fi
+  [[ "$ok" -eq 1 ]]
+}
+
+# fetch_debug_pod_probe <node> - creates the probe Pod, execs the probe
+# script into it (stdin, same "bash -s"-style approach as SSH), captures
+# output, deletes the Pod, and returns the raw probe text. Prints nothing
+# and returns 1 if the Pod never became Ready in time.
+fetch_debug_pod_probe() {
+  local node="$1" pod_name raw
+  pod_name="dxo2-probe-$(sanitize_pod_name "$node")-${RUN_TS}"
+  [[ ${#pod_name} -gt 250 ]] && pod_name="${pod_name:0:250}"
+
+  if ! create_debug_pod "$node" "$pod_name"; then
+    log_warn "Failed to create debug pod on node '${node}' (RBAC? PodSecurity policy? image pull?)."
+    delete_debug_pod "$pod_name"
+    return 1
+  fi
+
+  if ! wait_debug_pod_ready "$pod_name" "$DEBUG_POD_TIMEOUT_SECONDS"; then
+    log_warn "Debug pod on node '${node}' did not become Ready within ${DEBUG_POD_TIMEOUT_SECONDS}s - skipping (see 'kubectl describe pod ${pod_name} -n ${DEBUG_POD_NAMESPACE}' if it's still around)."
+    delete_debug_pod "$pod_name"
+    return 1
+  fi
+
+  if ! raw="$(printf '%s' "$(build_debug_pod_probe)" | kube exec -i "$pod_name" -n "$DEBUG_POD_NAMESPACE" -- sh -s 2>&1)"; then
+    log_warn "Host ${node}: debug-pod exec failed - raw output (if any) captured for review."
+  fi
+  delete_debug_pod "$pod_name"
+  printf '%s' "$raw"
+}
+
+# ---------------------------------------------------------------------------
 # Remote probe: a single SSH round-trip per host running only standard,
 # read-only OS utilities. Every tool is checked with `command -v` first; a
 # missing OPTIONAL tool is reported as such (never installed by this script).
@@ -706,6 +897,113 @@ REMOTE_SCRIPT
 )"
   script="${script//__SAMPLE_SECONDS__/${SAMPLE_SECONDS}}"
   script="${script//__SAMPLE_COUNT__/${SAMPLE_COUNT}}"
+  printf '%s' "$script"
+}
+
+# ---------------------------------------------------------------------------
+# busybox/POSIX-sh probe for --debug-pod mode. Deliberately plain POSIX
+# shell (no bashisms - busybox's ash does not support all of them) and
+# reads only /proc, /sys and (read-only) /host - never writes anything.
+#
+# Most of the marker sections intentionally match build_remote_probe()'s
+# exact format (###UPTIME### text containing "load average: a, b, c",
+# ###FREE### with "Mem:" as field 1, total as field 2, available as the
+# last field) so the SAME downstream parse_section()-based parsing works
+# unchanged for both collection modes. CPU/steal is the one exception -
+# busybox has neither vmstat nor mpstat, so it's computed here directly
+# from two /proc/stat samples and reported under its own honest
+# "###CPUSTAT###" marker instead of faking a vmstat-shaped table.
+#
+# /proc/stat, /proc/meminfo and /proc/loadavg reflect the HOST kernel's
+# global counters regardless of hostPID (they are not PID-namespaced);
+# hostPID is set on the Pod anyway to match kubectl-debug-node's own
+# convention and leave room for future per-process probes. "df /host"
+# resolves to the real underlying host filesystem (bind mounts don't
+# create a new filesystem) but only covers the host's root filesystem -
+# other separately-mounted host filesystems are not visible this way,
+# since the container does not share the host's mount namespace.
+# ---------------------------------------------------------------------------
+build_debug_pod_probe() {
+  local script
+  script="$(cat <<'DEBUG_POD_SCRIPT'
+echo "###HOST### $(cat /proc/sys/kernel/hostname 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+
+if [ -r /proc/loadavg ]; then
+  echo "###UPTIME### load average: $(awk '{print $1", "$2", "$3}' /proc/loadavg)"
+else
+  echo "###UPTIME### MISSING: /proc/loadavg unreadable"
+fi
+
+echo "###NPROC### $(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo unknown)"
+
+echo "###FREE###"
+if [ -r /proc/meminfo ]; then
+  awk '
+    /^MemTotal:/     {t=$2}
+    /^MemAvailable:/ {a=$2}
+    END { printf "Mem: %d %d %d\n", t, t-a, a }
+  ' /proc/meminfo
+else
+  echo "MISSING: /proc/meminfo unreadable"
+fi
+
+echo "###DF###"
+if command -v df >/dev/null 2>&1; then
+  df -h /host 2>/dev/null
+  echo "(host root filesystem only via this collection method - other host mounts are not visible)"
+else
+  echo "MISSING: 'df' not available in this image"
+fi
+
+echo "###CPUSTAT###"
+if [ -r /proc/stat ]; then
+  set -- $(awk '/^cpu /{print $2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat)
+  u1=$1; n1=$2; s1=$3; i1=$4; w1=$5; ir1=$6; so1=$7; st1=$8
+  sleep __SAMPLE_SECONDS__
+  set -- $(awk '/^cpu /{print $2,$3,$4,$5,$6,$7,$8,$9}' /proc/stat)
+  u2=$1; n2=$2; s2=$3; i2=$4; w2=$5; ir2=$6; so2=$7; st2=$8
+  total1=$((u1+n1+s1+i1+w1+ir1+so1+st1))
+  total2=$((u2+n2+s2+i2+w2+ir2+so2+st2))
+  dtotal=$((total2-total1))
+  if [ "$dtotal" -gt 0 ]; then
+    idle_pct=$(( (i2-i1)*100/dtotal ))
+    steal_pct=$(( (st2-st1)*100/dtotal ))
+  else
+    idle_pct=100; steal_pct=0
+  fi
+  echo "idle=${idle_pct} steal=${steal_pct}"
+else
+  echo "MISSING: /proc/stat unreadable"
+fi
+
+echo "###MPSTAT_MISSING###"
+echo "###IOSTAT_MISSING###"
+
+echo "###NFSMOUNTS###"
+grep -E ' nfs4? ' /proc/mounts 2>/dev/null
+true
+
+echo "###NFSIOSTAT_MISSING###"
+echo "###NFSSTAT_MISSING###"
+
+echo "###HUNGTASK###"
+if command -v dmesg >/dev/null 2>&1; then
+  dmesg 2>/dev/null | grep -Ei 'hung_task|blocked for more than|nfs: server .* not responding' | tail -n 10
+else
+  echo "MISSING: 'dmesg' not available/permitted in this image"
+fi
+
+echo "###OOM###"
+if command -v dmesg >/dev/null 2>&1; then
+  dmesg 2>/dev/null | grep -i 'oom-kill' | tail -n 10
+else
+  echo "MISSING: 'dmesg' not available/permitted in this image"
+fi
+
+echo "###END###"
+DEBUG_POD_SCRIPT
+)"
+  script="${script//__SAMPLE_SECONDS__/${SAMPLE_SECONDS}}"
   printf '%s' "$script"
 }
 
@@ -836,6 +1134,7 @@ render_node_card() {
     direct-fqdn|direct-ip) ssh_label="ssh:ok"; ssh_colour="$C_GRN" ;;
     jump)                  ssh_label="ssh:jump"; ssh_colour="$C_GRN" ;;
     local)                 ssh_label="local"; ssh_colour="$C_GRN" ;;
+    debug-pod)             ssh_label="debug-pod"; ssh_colour="$C_GRN" ;;
     *)                     ssh_label="ssh:n/a"; ssh_colour="$C_YEL" ;;
   esac
   steal_txt="steal:$(fmt_pct4 "$steal_pct" | sed 's/^ *//')"
@@ -899,29 +1198,39 @@ render_ascii_node_map() {
 # ---------------------------------------------------------------------------
 collect_host_metrics() {
   local name="$1" ip="$2" role="$3"
-  local cpu_cap="${4:-NA}" mem_cap_gb="${5:-NA}" preferred="${6:-}"
-  local ssh_mode="none" raw=""
+  local cpu_cap="${4:-NA}" mem_cap_gb="${5:-NA}" preferred="${6:-}" k8s_node="${7:-}"
+  local ssh_mode="none" raw="" already_fetched=0
 
-  if [[ "$SKIP_SSH" -eq 0 ]]; then
+  if [[ "$COLLECT_VIA_DEBUG_POD" -eq 1 && -n "$k8s_node" ]]; then
+    log_info "Host ${name}: collecting OS-level metrics via a short-lived busybox debug pod on node '${k8s_node}' (no SSH)..."
+    if raw="$(fetch_debug_pod_probe "$k8s_node")"; then
+      ssh_mode="debug-pod"
+    else
+      ssh_mode="none"
+    fi
+    already_fetched=1
+  elif [[ "$SKIP_SSH" -eq 0 ]]; then
     detect_ssh_mode "$name" "$ip" "$preferred"
     ssh_mode="${NODE_SSH_MODE[$name]}"
   fi
 
-  if [[ "$SKIP_SSH" -eq 1 || "$ssh_mode" == "none" ]]; then
-    log_warn "Host ${name} (${ip}): SSH not available - recording kubectl-derived metrics only."
-    printf 'SSH not attempted or not reachable for %s (%s)\n' "$name" "$ip" >"${RAW_DIR}/${name}.log"
+  if [[ "$SKIP_SSH" -eq 1 && "$already_fetched" -eq 0 ]] || [[ "$ssh_mode" == "none" ]]; then
+    log_warn "Host ${name} (${ip}): no OS-level metrics available - recording kubectl-derived metrics only."
+    printf 'No OS-level probe attempted or available for %s (%s)\n' "$name" "$ip" >"${RAW_DIR}/${name}.log"
     write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},NA,NA,NA,NA,NA,NA,NA,NA,NA,unreachable"
-    report "  ${name} (${role}): SSH unavailable - kubectl-only. cpu=${KTOP_CPU_PCT[$name]:-NA}% mem=${KTOP_MEM_PCT[$name]:-NA}%"
+    report "  ${name} (${role}): no OS-level metrics - kubectl-only. cpu=${KTOP_CPU_PCT[$name]:-NA}% mem=${KTOP_MEM_PCT[$name]:-NA}%"
     return
   fi
 
-  if [[ "$ssh_mode" == "local" ]]; then
-    log_info "Host ${name} (${ip}): this is the local machine - collecting OS-level metrics directly, no SSH needed..."
-  else
-    log_info "Host ${name} (${ip}): collecting OS-level metrics via SSH (${ssh_mode} -> ${NODE_SSH_HOST[$name]})..."
-  fi
-  if ! raw="$(remote_exec_script "$name" "$(build_remote_probe)" 2>&1)"; then
-    log_warn "Host ${name} (${ip}): remote probe command failed - raw output (if any) saved for review."
+  if [[ "$already_fetched" -eq 0 ]]; then
+    if [[ "$ssh_mode" == "local" ]]; then
+      log_info "Host ${name} (${ip}): this is the local machine - collecting OS-level metrics directly, no SSH needed..."
+    else
+      log_info "Host ${name} (${ip}): collecting OS-level metrics via SSH (${ssh_mode} -> ${NODE_SSH_HOST[$name]})..."
+    fi
+    if ! raw="$(remote_exec_script "$name" "$(build_remote_probe)" 2>&1)"; then
+      log_warn "Host ${name} (${ip}): remote probe command failed - raw output (if any) saved for review."
+    fi
   fi
   printf '%s\n' "$raw" >"${RAW_DIR}/${name}.log"
 
@@ -941,31 +1250,51 @@ collect_host_metrics() {
     mem_used_pct="NA"
   fi
 
-  disk_max_pct="$(parse_section "$raw" DF | awk 'NR>1 {gsub("%","",$6); if ($6+0>m) m=$6+0} END{if (m=="") print "NA"; else print m+0}')"
+  # Scans every field for a bare "NN%" token rather than assuming a fixed
+  # column index - `df -hT` (SSH path) and busybox's plain `df -h` (no -T
+  # support, --debug-pod path) put the Use% column in different positions,
+  # and this works for both without needing a mode-specific parser.
+  disk_max_pct="$(parse_section "$raw" DF | awk '
+    NR==1 { next }
+    { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+%$/) { v=$i; gsub("%","",v); if (v+0>m) m=v+0 } }
+    END { if (m=="") print "NA"; else print m+0 }
+  ')"
   [[ -z "$disk_max_pct" ]] && disk_max_pct="NA"
 
-  # Both of these locate their column by position in vmstat's own header
-  # line rather than assuming a fixed index - newer procps-ng builds append
-  # a "gu" (guest%) column after "st", which would otherwise make a fixed
-  # $NF silently report guest time instead of steal time here.
-  steal_pct="$(parse_section "$raw" VMSTAT | awk '
-    /^[[:space:]]*r[[:space:]]+b[[:space:]]+swpd/ { for (i=1;i<=NF;i++) if ($i=="st") stcol=i; next }
-    stcol && $1 ~ /^[0-9]+$/ { st=$(stcol) }
-    END { if (st=="") print "NA"; else print st+0 }
-  ')"
-  [[ -z "$steal_pct" ]] && steal_pct="NA"
+  if [[ "$ssh_mode" == "debug-pod" ]]; then
+    # busybox has neither vmstat nor mpstat - build_debug_pod_probe()
+    # computes idle%/steal% itself from two /proc/stat samples and reports
+    # them under its own honest "###CPUSTAT### idle=NN steal=NN" marker.
+    local cpustat idle_v steal_v
+    cpustat="$(parse_section "$raw" CPUSTAT)"
+    idle_v="$(printf '%s' "$cpustat" | grep -Eo 'idle=[0-9]+' | cut -d= -f2 || true)"
+    steal_v="$(printf '%s' "$cpustat" | grep -Eo 'steal=[0-9]+' | cut -d= -f2 || true)"
+    if [[ -n "$idle_v" ]]; then cpu_used_pct=$(( 100 - idle_v )); else cpu_used_pct="NA"; fi
+    steal_pct="${steal_v:-NA}"
+  else
+    # Both of these locate their column by position in vmstat's own header
+    # line rather than assuming a fixed index - newer procps-ng builds
+    # append a "gu" (guest%) column after "st", which would otherwise make
+    # a fixed $NF silently report guest time instead of steal time here.
+    steal_pct="$(parse_section "$raw" VMSTAT | awk '
+      /^[[:space:]]*r[[:space:]]+b[[:space:]]+swpd/ { for (i=1;i<=NF;i++) if ($i=="st") stcol=i; next }
+      stcol && $1 ~ /^[0-9]+$/ { st=$(stcol) }
+      END { if (st=="") print "NA"; else print st+0 }
+    ')"
+    [[ -z "$steal_pct" ]] && steal_pct="NA"
 
-  # Overall CPU busy% (100 - idle%) from vmstat - this is what actually
-  # drives the node map's CPU bar. kubectl-derived cpu% (KTOP_CPU_PCT,
-  # still recorded separately below) requires metrics-server, which many
-  # real clusters simply don't have installed; this OS-level figure works
-  # regardless, the same way disk_max_pct/steal_pct already do.
-  cpu_used_pct="$(parse_section "$raw" VMSTAT | awk '
-    /^[[:space:]]*r[[:space:]]+b[[:space:]]+swpd/ { for (i=1;i<=NF;i++) if ($i=="id") idcol=i; next }
-    idcol && $1 ~ /^[0-9]+$/ { id=$(idcol) }
-    END { if (id=="") print "NA"; else printf "%d", 100-id }
-  ')"
-  [[ -z "$cpu_used_pct" ]] && cpu_used_pct="NA"
+    # Overall CPU busy% (100 - idle%) from vmstat - this is what actually
+    # drives the node map's CPU bar. kubectl-derived cpu% (KTOP_CPU_PCT,
+    # still recorded separately below) requires metrics-server, which many
+    # real clusters simply don't have installed; this OS-level figure
+    # works regardless, the same way disk_max_pct/steal_pct already do.
+    cpu_used_pct="$(parse_section "$raw" VMSTAT | awk '
+      /^[[:space:]]*r[[:space:]]+b[[:space:]]+swpd/ { for (i=1;i<=NF;i++) if ($i=="id") idcol=i; next }
+      idcol && $1 ~ /^[0-9]+$/ { id=$(idcol) }
+      END { if (id=="") print "NA"; else printf "%d", 100-id }
+    ')"
+    [[ -z "$cpu_used_pct" ]] && cpu_used_pct="NA"
+  fi
 
   iostat_max_util="$(parse_section "$raw" IOSTAT | awk '$1 ~ /^(sd|nvme|vd|xvd|dm-)/ {u=$NF; if (u+0>m) m=u+0} END{if (m=="") print "NA"; else print m+0}')"
   [[ -z "$iostat_max_util" ]] && iostat_max_util="NA"
@@ -1098,6 +1427,14 @@ main() {
 
   report ""
   report "--- Per-node OS-level metrics ------------------------------------------"
+  if [[ "$COLLECT_VIA_DEBUG_POD" -eq 1 ]]; then
+    if ! check_debug_pod_permissions; then
+      log_err "Disabling --debug-pod for this run due to missing permissions (see above); falling back to SSH/kubectl-only metrics."
+      COLLECT_VIA_DEBUG_POD=0
+    else
+      log_ok "Debug-pod RBAC check passed (create/exec/delete pods in namespace '${DEBUG_POD_NAMESPACE}')."
+    fi
+  fi
   if [[ "$SKIP_SSH" -eq 0 ]] && is_host_local "$ENTRY_HOST"; then
     log_info "Entry point '${ENTRY_HOST}' matches this machine's own hostname - the SSH jump-hop fallback (-J) will be skipped for every host below (jumping through yourself is pointless); only direct SSH will be attempted, and any host that IS this machine will be probed locally with no SSH at all."
   fi
@@ -1106,7 +1443,7 @@ main() {
     preferred_fqdn=""
     [[ -n "$SSH_DOMAIN" ]] && preferred_fqdn="${NODE_NAMES[$i]}.${SSH_DOMAIN}"
     collect_host_metrics "${NODE_NAMES[$i]}" "${NODE_IPS[$i]}" "${NODE_ROLES[$i]}" \
-      "${NODE_CPU_CAP[$i]}" "$(( $(to_mib "${NODE_MEM_CAP[$i]}") / 1024 ))" "$preferred_fqdn"
+      "${NODE_CPU_CAP[$i]}" "$(( $(to_mib "${NODE_MEM_CAP[$i]}") / 1024 ))" "$preferred_fqdn" "${NODE_NAMES[$i]}"
   done
 
   if [[ "${#NFS_TARGETS[@]}" -gt 0 ]]; then

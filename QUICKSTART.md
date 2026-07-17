@@ -50,17 +50,44 @@
 ./dxo2_infra_eval.sh <entry-host> --nodes node1,node2
 ```
 
+### No SSH access to the nodes? Use --debug-pod instead
+
+If SSH isn't set up (or the account you have isn't authorized on the
+nodes - a real situation this tool hit), collect the same OS-level
+metrics via a temporary, non-privileged `busybox` Pod per node instead:
+
+```sh
+./dxo2_infra_eval.sh <entry-host> --debug-pod
+```
+
+This needs `create`/`exec`/`delete` on Pods in the target namespace
+(default: `default`; override with `--debug-pod-namespace`) - a
+different, broader permission than the rest of this read-only tool,
+which only ever needs `get`. It's checked once upfront; if missing, the
+run falls back to SSH/kubectl-only metrics automatically. See
+README.md for the full safety model (non-privileged, read-only host
+mount, minimal resource requests, guaranteed cleanup).
+
 ### Troubleshooting
 
 - `kubectl` errors immediately -> your kubeconfig isn't pointed at the
   cluster, or the API isn't reachable from this machine.
 - A node shows `ssh_mode=none` in `nodes.csv` -> SSH key-based access
   isn't set up for `SSH_USER` on that node (or firewall/network is
-  blocking it); kubectl-derived figures are still recorded.
+  blocking it); kubectl-derived figures are still recorded. Consider
+  `--debug-pod` (above) as an alternative.
 - A metric column shows `NA` -> the tool that feeds it (e.g. `sysstat` for
   `iostat`/`mpstat`, `nfs-utils` for `nfsiostat`) isn't installed on that
   node. The script tells you which package to ask the node admin to add;
-  it will never install it for you.
+  it will never install it for you. (`--debug-pod` mode reports `NA` for
+  `iostat_max_util_pct`/`nfs_avg_rtt_ms` the same way, since busybox has
+  neither `sysstat` nor `nfsiostat` - not a missing-package situation
+  there, just a tooling limit of that image.)
+- `--debug-pod` reports "did not become Ready" for a node -> check
+  `kubectl describe pod <name> -n <namespace>` (the exact command is
+  printed in the warning) - common causes are a PodSecurity policy, an
+  image pull restriction in an air-gapped registry, or a taint this
+  tool's broad toleration doesn't actually satisfy.
 
 ## dxo2_services_check.sh - DX O2 service health check
 

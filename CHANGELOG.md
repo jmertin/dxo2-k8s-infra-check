@@ -148,3 +148,64 @@ text captured in the user's dump (a slightly different column layout than
 earlier synthetic tests - no `gu` column on this system) before committing,
 and re-ran the full mixed local+unreachable-node scenario end to end to
 confirm the CSV, node map, and `summary.md` (still ANSI-clean) all agree.
+
+2026-07-17 @ 12:20 - Added `--debug-pod`: an SSH-free alternative for
+per-node OS-level metrics, prompted by `dump/DXO2_data_collection.md`
+which documents `kubectl debug node --image=busybox` (the same image the
+DX O2 installer's own NFS-checker tooling already uses) as a way to reach
+node-level data without SSH. Off by default - SSH remains the default
+collection path since it never touches the cluster scheduler at all.
+
+- Creates one short-lived, non-privileged Pod per node (`allowPrivilegeEscalation: false`, all capabilities dropped, host `/` mounted
+  read-only at `/host`, 10m CPU/16Mi memory request), execs the probe
+  script into it over stdin (the same "pipe to `sh -s`" approach already
+  used for SSH, for the same remote-argument-flattening reasons), then
+  deletes it immediately. Every created Pod is also tracked in
+  `CREATED_DEBUG_PODS` for a best-effort cleanup pass on exit (folded
+  into the existing combined `cleanup_on_exit` trap alongside the SSH
+  ControlMaster socket dir), and `activeDeadlineSeconds` on the Pod
+  itself is an independent second safety net.
+- Added `check_debug_pod_permissions()`: unlike the rest of this
+  read-only tool, `--debug-pod` needs create/exec/delete on Pods -
+  checked once upfront via `kubectl auth can-i` so a missing permission
+  is diagnosed in one place, with automatic fallback to SSH/kubectl-only
+  metrics, rather than N confusing per-node failures.
+- New `build_debug_pod_probe()`: a plain-POSIX-sh probe (busybox's `ash`
+  doesn't support all bashisms) reusing the exact same `###MARKER###`
+  format as the SSH probe wherever the underlying data is genuinely
+  compatible (`###UPTIME###`, `###FREE###`, `###HUNGTASK###`/`###OOM###`
+  via `dmesg` - busybox has no `journalctl`), so the existing
+  `parse_section()`-based parsing needed no changes for those. CPU/steal
+  is the one case that isn't reused as-is: busybox has neither `vmstat`
+  nor `mpstat`/`sysstat`, so it's computed directly from two `/proc/stat`
+  samples and reported under its own honest `###CPUSTAT### idle=NN
+  steal=NN` marker instead of faking a `vmstat`-shaped table just to fit
+  the existing parser - `collect_host_metrics()` branches on
+  `ssh_mode=="debug-pod"` to read it.
+- Made the disk-usage parser scan every field for a bare `NN%` token
+  instead of assuming a fixed column index - busybox's `df -h` (no `-T`
+  support) and the SSH path's `df -hT` put the `Use%` column in
+  different positions, and this one parser now handles both without a
+  mode-specific branch. Improves the existing SSH path too, not just the
+  new one.
+- `render_node_card()` shows a green "debug-pod" label in the SSH-mode
+  footer, matching the "local" label treatment.
+- Only applies to actual cluster nodes, passed through a new 7th
+  `collect_host_metrics()` parameter - the dedicated NFS storage host
+  (not a cluster member) always uses SSH/local regardless of
+  `--debug-pod`.
+
+Verified end to end with hand-built `kubectl` mocks covering all three
+outcomes: full success (mocked pod lifecycle actually execs the real
+probe script under `dash` for a genuine POSIX-compatibility test,
+confirmed correct CPU/Mem/load-average values, and exactly one pod
+create+delete), the Pod never reaching `Running` (graceful fallback to
+kubectl-only, pod still deleted), and RBAC denied (clean one-time
+diagnostic, automatic fallback, no per-node spam). The probe script
+itself was also run standalone under `dash` (a strict POSIX shell,
+closer to busybox's `ash` than bash) against this machine's real
+`/proc` to confirm portability before wiring it into the mocks. Added
+`COLLECT_VIA_DEBUG_POD`/`DEBUG_POD_IMAGE`/`DEBUG_POD_NAMESPACE`/
+`DEBUG_POD_TIMEOUT_SECONDS` to `dxo2_infra_eval.conf.example`; updated
+`README.md` and `QUICKSTART.md` with the full safety model and
+troubleshooting guidance.

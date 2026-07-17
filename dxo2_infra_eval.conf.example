@@ -29,11 +29,20 @@ SSH_KEY=""
 # runs but each node also has a resolvable DNS name.
 SSH_DOMAIN=""
 
-# Sampling window for vmstat / mpstat / iostat / nfsiostat. Kept short on
-# purpose to minimise observation overhead on a production system - do not
-# raise these to "benchmark" durations.
+# Sampling window for vmstat / mpstat / iostat / nfsiostat (and, for
+# --debug-pod, the /proc/stat-based CPU sample). Kept short on purpose to
+# minimise observation overhead on a production system - do not raise
+# these to "benchmark" durations.
 SAMPLE_SECONDS=2
 SAMPLE_COUNT=3
+
+# --debug-pod: use a short-lived busybox Pod per node instead of SSH for
+# OS-level metrics (useful when SSH access to nodes isn't available/
+# granted - see README.md for the full safety model). Off by default.
+COLLECT_VIA_DEBUG_POD=0
+DEBUG_POD_IMAGE="busybox"
+DEBUG_POD_NAMESPACE="default"
+DEBUG_POD_TIMEOUT_SECONDS=60
 
 # Warning / critical thresholds (percent, unless noted) used only to colour
 # the summary output - they never change what is collected.
