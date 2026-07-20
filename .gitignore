@@ -5,3 +5,7 @@ dxo2_services_check.conf
 # Generated reports (point-in-time data, not source)
 dxo2_infra_eval_reports/
 dxo2_services_check_reports/
+
+# Anonymization lookup tables (--anonymize) - re-identify real hostnames/
+# IPs, must never be committed or shared alongside a report
+dxo2_infra_eval_node_maps/

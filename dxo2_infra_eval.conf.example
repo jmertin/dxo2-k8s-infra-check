@@ -14,7 +14,9 @@
 
 # SSH user used to connect to cluster nodes for OS-level metrics collection.
 # Must already have passwordless (key-based) SSH access to every node - this
-# script never prompts for, nor stores, a password. Defaults to whoever
+# script never prompts for, nor stores, a password for a k8s node (see
+# NFS_SSH_PASSWORD_PROMPT below for the one deliberate exception: a
+# dedicated NFS storage host). Defaults to whoever
 # runs the script (not root) - root SSH is commonly locked down, and it
 # isn't actually needed for almost anything collected here (uptime, free,
 # df, vmstat, mpstat, iostat, NFS mount stats all work as any regular
@@ -37,6 +39,16 @@ SSH_KEY=""
 # when node InternalIPs are private/unroutable from wherever this script
 # runs but each node also has a resolvable DNS name.
 SSH_DOMAIN=""
+
+# A dedicated NFS storage host is commonly locked down differently from
+# cluster nodes - no automated/key-based SSH access at all, since it can
+# hold sensitive data. If key-based SSH to it fails, this tool prompts
+# for a password interactively so it can still collect OS-level data -
+# but ONLY when this is running attended (a real terminal on stdin) and
+# ONLY for NFS servers, never for a k8s node, never for an unattended/
+# cron run. Set to 0 (or pass --no-nfs-password) to always skip straight
+# to the node-description fallback instead.
+NFS_SSH_PASSWORD_PROMPT=1
 
 # Sampling window for vmstat / mpstat / iostat / nfsiostat (and, for
 # --debug-pod, the /proc/stat-based CPU sample). Kept short on purpose to
@@ -67,6 +79,17 @@ DEBUG_POD_NAMESPACE="default"
 # How long to wait for the probe Pod to reach Running before giving up on
 # that node (also the Pod's own activeDeadlineSeconds safety net).
 DEBUG_POD_TIMEOUT_SECONDS=60
+
+# Anonymization: replace every real node/IP/NFS-server identifier with a
+# plain "${ANON_PREFIX}N" label in the console output, run.log,
+# summary.txt/summary.md, nodes.csv, and raw/<host>.log - for runs whose
+# output goes to a customer/support ticket that shouldn't show real
+# hostnames. Off by default. A lookup table re-identifying every label is
+# written to ANON_MAP_DIR (deliberately OUTSIDE dxo2_infra_eval_reports/)
+# so the report itself never carries the means to undo the anonymization.
+ANONYMIZE_HOSTNAMES=0
+ANON_PREFIX="node"
+#ANON_MAP_DIR="/path/to/somewhere/private"   # default: a sibling dir next to dxo2_infra_eval_reports/
 
 # Warning / critical thresholds (percent, unless noted) used only to colour
 # the summary output - they never change what is collected.

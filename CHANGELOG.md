@@ -300,3 +300,235 @@ metrics-server also available, confirming the new `nodes.csv` schema and
 node map together; and `--debug-pod-image` threading through correctly
 from both the CLI flag and the config file into the actual created Pod
 manifest.
+
+2026-07-17 - Fixed `--debug-pod` disk usage (`disk_used_pct`) always
+showing `NA`, reported after real-cluster testing.
+- Root cause: the shared disk-usage parser had `NR==1 { next }`, which
+  blindly discards the first line of the `###DF###` section on the
+  assumption it's always a real `df` header row. True for the SSH path
+  (`df -hT` always prints one), but not for `--debug-pod`: if `df -h
+  /host` fails or produces no rows in that busybox container, the
+  section contains only the always-emitted "(host root filesystem
+  only...)" annotation line, which `NR==1` discarded before any `%`
+  token could ever be scanned - so disk usage silently showed `NA` even
+  in cases where it should not have. Removed the positional skip
+  entirely: the header's own `Use%` field never matches the parser's
+  numeric-only `NN%` regex, so no header-skip was actually needed to
+  begin with.
+- Also hardened `build_debug_pod_probe()`'s DF section: falls back from
+  `df -h /host` to plain `df /host` if the `-h` output has no `%` token
+  at all (covers busybox builds where `-h` isn't supported), and now
+  only prints the "(host root filesystem only...)" annotation when `df`
+  actually produced usable output - a genuine failure prints a clear
+  `MISSING: ... is /host actually mounted?` diagnostic (with the
+  underlying df error) instead of a silent, misleading `NA`.
+- Broadened the percentage regex to also match decimal `Use%` values
+  (`42.5%`), not just whole-number ones.
+
+Verified under `dash` end-to-end (probe snippet -> `parse_section` ->
+awk parser) against three simulated busybox behaviours: normal
+`df -h` success, `-h` unsupported (fallback to plain `df`), and a
+`/host` mount failure - correct `disk_used_pct` in the first two cases,
+honest `NA` (with a diagnostic in the raw log) in the third.
+
+2026-07-20 - Added automatic per-host SSH fallback for OS-level metrics,
+reported after the NFS server came back with no data collected at all.
+- Root cause: `collect_host_metrics()` only tried SSH for a k8s node
+  when debug-pod wasn't attempted in the first place (`--ssh`/
+  `COLLECT_VIA_DEBUG_POD=0`). If debug-pod *was* attempted and failed for
+  an individual node (a taint, a PodSecurity policy, an air-gapped image
+  pull - none of which the one-time upfront RBAC check catches), that
+  node dropped straight to Tier 3 (node-description/allocation) with no
+  SSH attempt at all. For the dedicated NFS server specifically - which
+  isn't a schedulable cluster node, so debug-pod never even applies -
+  SSH was always the only method tried, but `check_prerequisites()` only
+  checked for the `ssh` binary's presence when `--ssh` was passed
+  (`COLLECT_VIA_DEBUG_POD -eq 0`); with debug-pod as the default, a
+  missing `ssh` binary on the machine running this script went
+  completely unflagged, so every SSH attempt for that host failed
+  silently, with no data and no explanation.
+- Fixed both: `collect_host_metrics()` now falls back to SSH (as the
+  current user, never assumed root - same as always) whenever debug-pod
+  either wasn't attempted or failed for that specific host, before
+  dropping any further to Tier 3/unavailable. `check_prerequisites()`
+  now checks for the `ssh` binary whenever `SKIP_SSH` isn't set,
+  regardless of which method is the default for the run, since SSH is
+  now always a live fallback path, not just an opt-in alternative.
+- Updated `--help`, `README.md`, and `QUICKSTART.md` to describe SSH as
+  the automatic per-host second tier (and the only tier for non-k8s
+  hosts like the NFS server) rather than something only used under
+  `--ssh`.
+
+Verified by sourcing the script as a library (stripping the trailing
+`main "$@"` call) and driving `collect_host_metrics()` directly against
+hand-built fake `ssh`/`fetch_debug_pod_probe` functions across four
+cases: debug-pod success (confirms SSH is never even attempted), debug-
+pod failure with SSH success (confirms the new fallback fires and
+produces measured data), debug-pod failure with SSH also unreachable
+(confirms correct cascade to Tier 3 allocation data), and a non-k8s host
+with no `k8s_node` at all (confirms the pre-existing NFS-server SSH path
+is unchanged).
+
+2026-07-20 - Added `--anonymize`: replaces real node/IP/NFS-server
+identifiers with plain `node1`, `node2`, ... labels across the report,
+for customers who don't want real hostnames in shared output.
+- Analyzed where real identifiers appear across the tool's output: k8s
+  node names/InternalIPs/SSH_DOMAIN-based FQDNs (discovered via kubectl),
+  NFS server hostnames and their resolved IPs (discovered via PV specs
+  and `getent`), and - subtly - real hostnames embedded *inside* another
+  host's own raw command output (e.g. an NFS mount source line naming a
+  different real server than the one that log belongs to). All of these
+  needed covering, not just the obvious `nodes.csv` "node" column.
+- Implementation: a single real-string -> anon-id map (`REDACT_MAP`),
+  built as each host is discovered (`discover_nodes()`,
+  `discover_nfs_targets()`, and the NFS collection loop's resolved-IP
+  lookup), applied via one `redact()` function wired into every output
+  boundary - `report()`, `md()`, `log_info/ok/warn/err`,
+  `write_csv_row()`, and the two `raw/<host>.log` write sites (both
+  filename and content) - rather than touched into the dozens of
+  individual call sites that build messages containing a real name/IP.
+  Substitution is longest-key-first literal substring replacement (no
+  regex-escaping needed for dots in IPs/FQDNs), so a real identifier gets
+  redacted everywhere it appears, including inside another host's raw
+  log content. Zero overhead and zero behaviour change unless
+  `--anonymize` is passed.
+- The person running the tool still needs to answer "what is `node13`,
+  really?" when asked - so a lookup table (`write_anon_map_file()`) is
+  written to a NEW directory, `dxo2_infra_eval_node_maps/`, deliberately
+  a sibling of `dxo2_infra_eval_reports/` rather than nested inside a
+  timestamped report directory, so the report itself stays safe to hand
+  off while the file that reverses the anonymization never travels with
+  it. `chmod 600`'d, and added to `.gitignore`. Overridable via
+  `--anon-map-dir`; label prefix overridable via `--anon-prefix`
+  (config: `ANONYMIZE_HOSTNAMES`, `ANON_MAP_DIR`, `ANON_PREFIX`).
+- Deliberately out of scope: the entry-point host supplied on the CLI
+  (operator-known input, not something this tool introduces) and the SSH
+  username - only identifiers this tool itself discovers are anonymized.
+- Updated `--help`, `README.md`, `QUICKSTART.md`,
+  `dxo2_infra_eval.conf.example`, and `.gitignore`.
+
+Verified by sourcing the script as a library (as in the SSH-fallback
+fix above) with a faked `kube()` and `fetch_debug_pod_probe()`: node and
+NFS discovery both produced correctly anonymized console/log output and
+a correctly grouped, version-sorted, `chmod 600` mapping file; a full
+`collect_host_metrics()` run confirmed the CSV row, the raw log
+filename, AND - the case most worth stress-testing - a fabricated NFS
+mount line inside one node's raw log referencing a SECOND real node's
+hostname, which was correctly relabelled too; a control run with
+`--anonymize` unset (default) confirmed zero behaviour change.
+
+2026-07-20 - When a `--debug-pod` step fails, the run.log warning and the
+host's raw log now show the exact command that was attempted (and what
+kubectl/the pod said back), not just "it failed".
+- `create_debug_pod()` now builds the Pod manifest into a variable first
+  (instead of piping a heredoc straight into `kubectl create -f -` with
+  output thrown away) and captures kubectl's combined stdout/stderr,
+  so a failure can be explained instead of just noted.
+- `fetch_debug_pod_probe()`'s three failure points (create, wait-for-
+  Ready timeout, exec) each now log the specific command attempted to
+  run.log, and also emit a fuller diagnostic - command, full manifest
+  sent, and kubectl/pod output - to stdout on failure. That diagnostic
+  ends up prepended to the host's `raw/<host>.log` (ahead of whatever
+  the SSH fallback or Tier 3 description ultimately produces), so it
+  survives even when a later tier succeeds and would otherwise have
+  silently overwritten the only record of what the debug-pod attempt
+  actually ran into.
+- Found and fixed a related bug while wiring this up: a failed `kubectl
+  exec` never actually made `fetch_debug_pod_probe()` return failure -
+  it logged a warning but fell through to print whatever exec's stdout/
+  stderr was (a kubectl error message) as if it were real probe data,
+  so the caller treated it as a successful "measured" collection instead
+  of falling back to SSH. Added the missing `return 1`.
+- Design note: the failure diagnostic is returned via stdout, not a
+  global variable - every caller invokes `fetch_debug_pod_probe()` as
+  `raw="$(fetch_debug_pod_probe ...)"`, which runs in a subshell, so a
+  plain global assigned inside it can never be read back by the caller.
+  An earlier version of this fix used a global and silently produced an
+  empty diagnostic every time until caught by the test below.
+
+Verified by sourcing the script as a library, faking `kube()`'s
+`create`/`get pod`/`exec`/`delete` responses, and driving all four
+outcomes: create-failure (RBAC-style `Forbidden` error), Ready-timeout
+(stuck in `Pending`), exec-failure (now correctly returns 1 and cascades
+to SSH/Tier 3 instead of being treated as success), and a clean success
+(confirming no failure block leaks into a good run). Also confirmed
+`--anonymize` correctly redacts the node name/IP embedded throughout
+the new diagnostic text (pod name, manifest, command line).
+
+2026-07-20 - Fixed `--debug-pod` create always failing on a real
+cluster, reported right after the command-logging change above finally
+made the error visible: "metadata.name: Invalid value ...: a lowercase
+RFC 1123 subdomain must consist of lowercase alphanumeric characters,
+'-' or '.' ...".
+- Root cause: `fetch_debug_pod_probe()` built the probe Pod's name as
+  `dxo2-probe-$(sanitize_pod_name "$node")-${RUN_TS}` - `sanitize_pod_name()`
+  was only ever applied to `$node`, while `$RUN_TS` (`date +%Y%m%d_%H%M%S`)
+  contains an underscore, which Kubernetes object names don't allow. Every
+  debug-pod create was therefore rejected by the API server - on every
+  cluster, regardless of RBAC/PodSecurity/image - and always had been.
+  Nobody noticed because `kubectl create`'s error output used to be piped
+  to `/dev/null` (see the create_debug_pod() rework two entries above) -
+  the run just silently fell back to SSH/Tier 3 every time, which looked
+  enough like "it worked" that the underlying pod creation never actually
+  succeeding went unnoticed until the new command-logging surfaced the
+  real kubectl error.
+- Fixed by sanitizing the WHOLE constructed name (`dxo2-probe-${node}-
+  ${RUN_TS}`) through `sanitize_pod_name()` instead of just the node
+  portion, so the RUN_TS underscore (or anything else non-RFC1123) gets
+  turned into `-` regardless of format. Also strip a trailing `-` after
+  the 250-character truncation, since truncation could otherwise land on
+  a dash and produce the same class of invalid name.
+
+Verified by simulating kubectl's own metadata.name regex validation in a
+mock `kube create`, confirming the old pod-name construction was
+rejected and the fixed one passes; then a full `collect_host_metrics()`
+run through mocked create/wait/exec/delete confirmed a real end-to-end
+successful debug-pod collection (`ssh_mode=debug-pod`, real disk/mem
+figures) in both normal and `--anonymize` mode. (Along the way, ruled
+out an apparent exec failure as a test-mock artifact - the mock wasn't
+draining stdin before responding, triggering a real SIGPIPE/141 under
+`pipefail` in the test harness only, not in the product code.)
+
+2026-07-20 - Added an interactive password-prompt fallback for dedicated
+NFS storage hosts, since key-based SSH to an NFS server is commonly
+unavailable by design (unlike cluster nodes) - these hosts can hold
+sensitive data and are routinely locked down/administered differently.
+- `detect_ssh_mode()` now takes a `role` argument. When all three
+  key-based attempts (preferred FQDN, IP, jump) fail AND `role` is
+  `nfs-storage`, it retries the same three attempts once more using a
+  new `SSH_OPTS_INTERACTIVE` option set (`_ssh_direct_interactive`/
+  `_ssh_jump_interactive`) - identical to the normal `SSH_OPTS` except
+  it drops `BatchMode=yes`/`PasswordAuthentication=no`/
+  `KbdInteractiveAuthentication=no`, so ssh's own "Password:" prompt can
+  reach the terminal instead of being rejected outright.
+- Gated on two conditions so this can never turn into an unattended run
+  hanging on a prompt nobody can answer: `role == "nfs-storage"` (never
+  a k8s node - those are expected to be automatable) and `[[ -t 0 ]]`
+  (a real controlling terminal on stdin - never a cron/CI run). A new
+  `NFS_SSH_PASSWORD_PROMPT` config var (default `1`) / `--no-nfs-password`
+  flag disables it explicitly for anyone who'd rather it never try.
+- The interactive attempt reuses the SAME `ControlPath` as the normal
+  `SSH_OPTS` (`ControlMaster=auto`/`ControlPersist=120`, already used
+  throughout this tool) - once the password-authenticated connection is
+  established, the actual data-collecting call right after (which still
+  uses plain `SSH_OPTS`/`BatchMode=yes`) transparently rides that same
+  multiplexed session rather than re-authenticating, so the password is
+  only ever asked for once per NFS host per run, not once per SSH call.
+- Updated `--help`, `README.md`, `QUICKSTART.md`, and
+  `dxo2_infra_eval.conf.example`.
+
+Verified by sourcing the script as a library with a fake `ssh` that
+rejects anything carrying `BatchMode=yes` but succeeds otherwise
+(simulating a server with key-based auth disabled but password auth
+available), run under `script` to allocate a real pty so `[[ -t 0 ]]`
+is genuinely true: confirmed the prompt fires and succeeds for
+`role=nfs-storage`, is skipped entirely (no hang) with no tty attached,
+is skipped entirely for a k8s node role even when attended, is skipped
+when `NFS_SSH_PASSWORD_PROMPT=0`, falls through cleanly to `none` when
+password auth also fails, and that `--anonymize` redacts the host
+identifier in the prompt's own log line. The ControlMaster-reuse claim
+for the follow-up data-collecting call itself is standard, well-
+documented OpenSSH behavior (same `ControlPath` on both option sets) but
+couldn't be exercised end-to-end here, since faking real SSH multiplexing
+would require an actual sshd - worth confirming on a real NFS server
+with password-only access during the next live test.

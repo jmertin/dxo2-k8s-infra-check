@@ -76,7 +76,10 @@ just `kubectl`. It's deliberately constrained:
   self-check before touching any node, so a missing permission is
   diagnosed clearly in one place instead of as N confusing per-node
   failures; the run falls back to Tier 2 (SSH) automatically if the
-  check fails.
+  check fails. Even when the upfront check passes, an individual node
+  can still fail its own debug-pod attempt (a taint, a PodSecurity
+  policy, an air-gapped image pull) - that node falls back to Tier 2
+  (SSH) on its own, without affecting any other node's collection.
 - Only applies to actual cluster nodes - the dedicated NFS storage host
   (not a cluster member) always uses SSH/local collection regardless.
 - busybox lacks `vmstat`/`mpstat`/`iostat`/`sysstat` entirely, so CPU
@@ -104,6 +107,19 @@ group membership, and degrades to `NA` (never a misleading `0`) without
 it. Nodes that resolve to the machine the script is already running on
 (a colocated bastion/NFS host, for example) are collected directly, with
 no SSH hop at all.
+
+**Dedicated NFS storage hosts get one extra chance key-based-only nodes
+don't**: NFS servers are routinely locked down differently from cluster
+nodes - no automated/key-based SSH access at all, since they can hold
+sensitive data - so a key-based failure there doesn't mean "give up",
+it means "ask a human". If key-based SSH to an NFS host fails, and this
+run is attended (a real terminal on stdin), you'll be prompted for a
+password once per NFS server; if it succeeds, the multiplexed SSH
+connection (`ControlMaster`/`ControlPersist`, already used throughout
+this tool) is transparently reused for the actual data collection right
+after, so the password is only ever entered once. Never applies to a
+k8s node, and never prompts on an unattended/cron run (`--no-nfs-password`
+disables it explicitly if you'd rather it never even try).
 
 #### Tier 3: node-description / pod-allocation fallback
 
@@ -177,8 +193,13 @@ shows which of the three tiers actually produced that card's numbers.
 - Permission to create/exec/delete Pods in the target namespace, for the
   default Tier 1 (`--debug-pod`) collection (checked upfront - see
   above). Falls back automatically to Tier 2/3 if missing.
-- Optional: `ssh` with existing key-based access to the nodes, for Tier 2
-  (`--ssh`). **Root is not required** - it defaults to whoever runs the
+- Recommended: `ssh` with existing key-based access to the nodes, for
+  Tier 2. This isn't only for `--ssh` - it's the automatic fallback
+  whenever Tier 1 fails for a given node, and the only method ever used
+  for non-k8s hosts like a dedicated NFS server (debug-pod can't reach
+  those - they aren't schedulable cluster nodes). Without it, such hosts
+  drop straight to Tier 3 (k8s nodes) or show no OS-level data at all
+  (non-k8s hosts). **Root is not required** - it defaults to whoever runs the
   script, and almost everything collected (`uptime`, `free`, `df`,
   `vmstat`, `mpstat`, `iostat`, NFS mount stats) works as any regular
   user; only the kernel hung-task/OOM check needs root or
@@ -193,10 +214,39 @@ shows which of the three tiers actually produced that card's numbers.
 cp dxo2_infra_eval.conf.example dxo2_infra_eval.conf   # optional, adjust as needed
 ./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip>            # debug-pod, no SSH needed (default)
 ./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> --ssh      # use SSH instead
+./dxo2_infra_eval.sh <api-server-or-bastion-fqdn-or-ip> --anonymize # hide real node/IP identifiers
 ./dxo2_infra_eval.sh --help
 ```
 
 See `QUICKSTART.md` for a walk-through.
+
+### Anonymization (`--anonymize`)
+
+Some customers don't want real node hostnames (or IPs) appearing in a
+report that gets shared outside their own team. `--anonymize` replaces
+every real identifier this tool would otherwise show - each k8s node's
+name/FQDN/InternalIP, and each NFS server's hostname/IP - with a plain
+`node1`, `node2`, ... label, consistently, everywhere: console output,
+`run.log`, `summary.txt`/`summary.md`, `nodes.csv`, and `raw/<host>.log`
+(both the filename AND the content - a node's own raw log can legitimately
+reference another host, e.g. an NFS mount source, and that gets relabelled
+too). Nothing about what is collected or how changes - only how it's
+displayed and written.
+
+The person running the tool still needs to be able to answer "what is
+`node13`, really?" when asked - so a lookup table mapping every label back
+to its real name/IP is written to `dxo2_infra_eval_node_maps/node_map_
+<timestamp>.txt`, a directory kept **outside** `dxo2_infra_eval_reports/`
+on purpose, `chmod 600`'d, and already covered by `.gitignore` - so the
+report directory itself stays safe to hand off, while the one file that
+reverses the anonymization never travels with it. Override the location
+with `--anon-map-dir <path>` (or `ANON_MAP_DIR` in the config file), and
+the label prefix with `--anon-prefix <text>` (default `node`).
+
+Out of scope, deliberately: the entry-point host you supply on the CLI
+(you already know it - it isn't something this tool introduces), and the
+SSH username. Only host identifiers this tool itself discovers are
+anonymized.
 
 ### Limitations
 
@@ -297,6 +347,7 @@ See `QUICKSTART.md` for a walk-through.
 | `dxo2_infra_eval.sh` | Hardware/load evaluation script |
 | `dxo2_infra_eval.conf.example` | Config template - copy to `dxo2_infra_eval.conf` (git-ignored) to override defaults |
 | `dxo2_infra_eval_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `nodes.csv`, `run.log`, `raw/<host>.log` |
+| `dxo2_infra_eval_node_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `dxo2_services_check.sh` | DX O2 service health check script |
 | `dxo2_services_check.conf.example` | Config template - copy to `dxo2_services_check.conf` (git-ignored) to override defaults |
 | `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod>.log` (only if `--logs-tail` used) |

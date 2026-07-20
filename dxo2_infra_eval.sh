@@ -28,15 +28,25 @@
 #                   needed at all, just kubectl. Every created Pod is
 #                   deleted immediately after use and also tracked for
 #                   best-effort cleanup on exit (even on error/Ctrl-C).
-#                   Pass --ssh to use SSH instead. If neither Pod-create
-#                   permission nor SSH is available, per-node figures
-#                   fall back further to node-description/pod-allocation
-#                   data from kubectl alone (clearly labelled as such -
-#                   see "metrics_source" in nodes.csv) rather than blank.
+#                   SSH (key-based, never assumed root) is the automatic
+#                   fallback whenever that fails for a given host, and the
+#                   only method ever tried for a dedicated NFS storage
+#                   host (not a schedulable node). If key-based SSH to an
+#                   NFS host fails and this is running attended, it will
+#                   prompt for a password once (--no-nfs-password to
+#                   disable) - NFS servers routinely restrict automated
+#                   access since they can hold sensitive data; this never
+#                   happens for a k8s node or an unattended/cron run. If
+#                   nothing worked, per-node figures fall back further to
+#                   node-description/pod-allocation data from kubectl alone
+#                   (clearly labelled as such - see "metrics_source" in
+#                   nodes.csv) rather than blank.
 #                 - No package is ever installed on any node, in any mode.
 #
 # Requires:     bash 4+, kubectl (configured against the target cluster).
-#               Optional: ssh (key-based access to nodes, for --ssh mode).
+#               Recommended: ssh (key-based access to nodes) - it's the
+#               automatic fallback whenever the debug-pod tier fails, and
+#               the only method used for a dedicated NFS storage host.
 #               See the binary checks below for what to install where if
 #               something is missing; this script never installs anything
 #               on its own, on the local machine or on any node.
@@ -80,6 +90,15 @@ SSH_DOMAIN=""
 SAMPLE_SECONDS=2
 SAMPLE_COUNT=3
 SKIP_SSH=0
+# Dedicated NFS storage hosts are commonly locked down differently from
+# cluster nodes - no automated/key-based access at all, since they can
+# hold sensitive data - so key-based SSH failing there doesn't mean "give
+# up", it means "ask a human". Only ever applies to NFS servers (never
+# k8s nodes), and only when this is running attended (a real terminal on
+# stdin) - see detect_ssh_mode(). Set to 0 (or pass --no-nfs-password) to
+# skip straight to the node-description fallback instead, e.g. for an
+# unattended/cron run where nobody is there to type a password anyway.
+NFS_SSH_PASSWORD_PROMPT=1
 KUBECONFIG_ARG=""
 NODE_FILTER=""
 OUTPUT_BASE_DIR="${SCRIPT_DIR}/dxo2_infra_eval_reports"
@@ -95,6 +114,19 @@ COLLECT_VIA_DEBUG_POD=1
 DEBUG_POD_IMAGE="busybox"
 DEBUG_POD_NAMESPACE="default"
 DEBUG_POD_TIMEOUT_SECONDS=60
+
+# Anonymization: replaces real node/IP/NFS-server identifiers with plain
+# sequential IDs ("node1", "node2", ...) everywhere a report/log would
+# otherwise show them - console output, run.log, summary.txt/summary.md,
+# nodes.csv, and raw/<host>.log (both filenames and content, since a
+# node's own raw log can legitimately reference ANOTHER host, e.g. an NFS
+# mount source). Off by default: this is for customers who don't want
+# real hostnames appearing in a shared report - it changes nothing about
+# what is collected or how, only how it's displayed/written. See
+# --anonymize / --anon-map-dir in --help.
+ANONYMIZE_HOSTNAMES=0
+ANON_PREFIX="node"
+ANON_MAP_DIR="${SCRIPT_DIR}/dxo2_infra_eval_node_maps"
 
 # Thresholds used only to colour the summary output - they never change
 # what is collected or how invasive the collection is.
@@ -150,24 +182,137 @@ resolve_host_ip() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# Anonymization (--anonymize): a single real-string -> "nodeN" substitution
+# map, applied at every output boundary (log_*/report/md/write_csv_row/raw
+# log writes) rather than at each of the dozens of call sites that build
+# messages containing a real name/IP - see the "ANONYMIZE_HOSTNAMES" comment
+# above for the rationale. REDACT_MAP is deliberately left empty (and
+# redact() a plain passthrough) unless --anonymize is set, so this costs
+# nothing on a normal run.
+# ---------------------------------------------------------------------------
+declare -A REDACT_MAP=()
+declare -a REDACT_KEYS_SORTED=()
+declare -A ANON_ROLE=()
+ANON_COUNTER=0
+ANON_LAST=""
+
+# Longest-first so a shorter real string that happens to be a substring of
+# a longer one (e.g. IP "10.0.0.1" inside "10.0.0.10") never gets replaced
+# before the longer, more specific one has already been consumed.
+rebuild_redact_key_order() {
+  REDACT_KEYS_SORTED=()
+  local key
+  while IFS= read -r key; do
+    REDACT_KEYS_SORTED+=("$key")
+  done < <(printf '%s\n' "${!REDACT_MAP[@]}" | awk '{print length, $0}' | sort -rn | cut -d' ' -f2-)
+}
+
+# anon_get_or_create <real-string> - looks up (or lazily creates) the anon
+# id for one physical host's PRIMARY identifier; result left in $ANON_LAST.
+# No-op (never creates an id) unless --anonymize is set.
+anon_get_or_create() {
+  local key="$1"
+  [[ "$ANONYMIZE_HOSTNAMES" -eq 1 && -n "$key" ]] || { ANON_LAST=""; return 0; }
+  if [[ -z "${REDACT_MAP[$key]:-}" ]]; then
+    ANON_COUNTER=$((ANON_COUNTER + 1))
+    REDACT_MAP["$key"]="${ANON_PREFIX}${ANON_COUNTER}"
+    rebuild_redact_key_order
+  fi
+  ANON_LAST="${REDACT_MAP[$key]}"
+}
+
+# anon_alias <real-string> <anon-id> - points an ADDITIONAL real string
+# (an IP, an FQDN) at an already-assigned anon id, without minting a new
+# one. Safe to call with an empty key or an already-mapped one (no-op).
+anon_alias() {
+  local key="$1" anon="$2"
+  [[ "$ANONYMIZE_HOSTNAMES" -eq 1 && -n "$key" && -n "$anon" && -z "${REDACT_MAP[$key]:-}" ]] || return 0
+  REDACT_MAP["$key"]="$anon"
+  rebuild_redact_key_order
+}
+
+# redact <text> - substitutes every known real identifier in <text> with
+# its anon id. Plain literal substring replacement (bash ${//}), not a
+# regex - no escaping needed for the dots in IPs/FQDNs, and it catches a
+# real identifier anywhere it appears (e.g. an NFS server hostname buried
+# inside a K8S NODE's own raw mount output), not just where it was
+# originally introduced.
+redact() {
+  local text="$1"
+  [[ "$ANONYMIZE_HOSTNAMES" -eq 1 && "${#REDACT_MAP[@]}" -gt 0 ]] || { printf '%s' "$text"; return 0; }
+  local key
+  for key in "${REDACT_KEYS_SORTED[@]}"; do
+    text="${text//$key/${REDACT_MAP[$key]}}"
+  done
+  printf '%s' "$text"
+}
+
+# write_anon_map_file - writes the real-identity lookup table an operator
+# needs to answer "what is node13, really?" - deliberately OUTSIDE
+# REPORT_DIR (default: a sibling "dxo2_infra_eval_node_maps/" directory
+# next to dxo2_infra_eval_reports/, not nested inside it) so the report
+# directory stays safe to hand to whoever shouldn't see real hostnames,
+# while this file - which reverses that entirely - never travels with it.
+write_anon_map_file() {
+  [[ "$ANONYMIZE_HOSTNAMES" -eq 1 && "${#REDACT_MAP[@]}" -gt 0 ]] || return 0
+  mkdir -p "$ANON_MAP_DIR"
+  local map_file="${ANON_MAP_DIR}/node_map_${RUN_TS}.txt"
+
+  # Group every real string sharing one anon id (name, FQDN, IP) onto a
+  # single line, keyed by anon id rather than by REDACT_MAP's own
+  # insertion order, since one host can register several aliases.
+  local -A by_anon=()
+  local key anon
+  for key in "${!REDACT_MAP[@]}"; do
+    anon="${REDACT_MAP[$key]}"
+    if [[ -n "${by_anon[$anon]:-}" ]]; then
+      by_anon["$anon"]="${by_anon[$anon]}, ${key}"
+    else
+      by_anon["$anon"]="$key"
+    fi
+  done
+
+  {
+    printf '# DX O2 Infrastructure Evaluation - anonymization mapping\n'
+    printf '# Run: %s\n' "$RUN_TS"
+    printf '# Report directory: %s\n' "$REPORT_DIR"
+    printf '#\n'
+    printf '# KEEP THIS FILE PRIVATE. It re-identifies every "%sN" label used\n' "$ANON_PREFIX"
+    printf '# throughout the accompanying report. Do not share it alongside the\n'
+    printf '# report directory, and never commit it to version control.\n'
+    printf '#\n'
+    printf '%-10s %-12s %s\n' "anon_id" "role" "real_identifiers (name/FQDN/IP)"
+    for anon in $(printf '%s\n' "${!by_anon[@]}" | sort -V); do
+      printf '%-10s %-12s %s\n' "$anon" "${ANON_ROLE[$anon]:-unknown}" "${by_anon[$anon]}"
+    done
+  } >"$map_file"
+  chmod 600 "$map_file" 2>/dev/null || true
+  log_ok "Anonymization enabled: node/IP identifiers in this report are now '${ANON_PREFIX}N' labels. Real identities saved to ${map_file} - kept OUTSIDE the report directory; never share or commit that file."
+}
+
 log_info() {
-  printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$*"
-  [[ -n "${LOG_FILE:-}" ]] && printf '[INFO] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$msg"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[INFO] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 log_ok() {
-  printf '%s[ OK ]%s %s - %s\n' "$C_GRN" "$C_RST" "$(ts)" "$*"
-  [[ -n "${LOG_FILE:-}" ]] && printf '[ OK ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[ OK ]%s %s - %s\n' "$C_GRN" "$C_RST" "$(ts)" "$msg"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ OK ] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 log_warn() {
-  printf '%s[WARN]%s %s - %s\n' "$C_YEL" "$C_RST" "$(ts)" "$*" >&2
-  [[ -n "${LOG_FILE:-}" ]] && printf '[WARN] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[WARN]%s %s - %s\n' "$C_YEL" "$C_RST" "$(ts)" "$msg" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[WARN] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 log_err() {
-  printf '%s[ERR ]%s %s - %s\n' "$C_RED" "$C_RST" "$(ts)" "$*" >&2
-  [[ -n "${LOG_FILE:-}" ]] && printf '[ERR ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[ERR ]%s %s - %s\n' "$C_RED" "$C_RST" "$(ts)" "$msg" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ERR ] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 
@@ -199,7 +344,12 @@ Options:
       --debug-pod-image <img>      Image to use (default: ${DEBUG_POD_IMAGE})
       --debug-pod-namespace <ns>   Namespace to create the probe Pod in (default: ${DEBUG_POD_NAMESPACE})
 
-  --ssh switches to SSH instead of debug-pod for OS-level metrics:
+  SSH is the automatic per-host fallback whenever debug-pod isn't usable -
+  it fires on its own for any node where the debug-pod attempt fails, and
+  is the only method ever tried for non-k8s hosts (e.g. a dedicated NFS
+  server, which debug-pod can never reach since it isn't a schedulable
+  node). --ssh instead makes SSH the FIRST choice for every host this run,
+  skipping the debug-pod attempt entirely:
       --ssh                  Use SSH instead of debug-pod for this run
   -u, --ssh-user <user>     SSH user for node-level metrics (default: ${SSH_USER})
   -i, --ssh-key <path>      SSH private key to use (default: ssh-agent / default identity)
@@ -207,6 +357,25 @@ Options:
                             tries "<node-name>.example.com" first) before falling back to the
                             node's InternalIP - useful when InternalIPs are not routable from
                             wherever this script runs but per-node DNS names are
+
+  A dedicated NFS storage host commonly restricts SSH differently from
+  cluster nodes (no automated/key-based access at all, since it can hold
+  sensitive data). If key-based SSH to it fails, this tool will prompt
+  for a password interactively (once per run, attended sessions only -
+  never for a k8s node, never when unattended):
+      --no-nfs-password      Skip the password prompt for NFS hosts too -
+                            go straight to the node-description fallback
+
+  --anonymize replaces every real node/IP/NFS-server identifier with a
+  plain "${ANON_PREFIX}N" label everywhere in the report/log output - for
+  runs whose output will be shared with someone who shouldn't see real
+  hostnames. A lookup table re-identifying every "${ANON_PREFIX}N" is
+  written OUTSIDE the report directory so it's never accidentally shared
+  alongside it:
+      --anonymize            Enable anonymized node/host labels for this run
+      --anon-prefix <text>   Label prefix (default: ${ANON_PREFIX}) -> "${ANON_PREFIX}1", "${ANON_PREFIX}2", ...
+      --anon-map-dir <path>  Where to write the real-identity lookup table
+                            (default: ${ANON_MAP_DIR})
 
   -o, --output-dir <path>   Directory to write reports to (default: ${OUTPUT_BASE_DIR})
   -c, --config <path>       Config file to source (default: ${CONFIG_FILE})
@@ -218,9 +387,10 @@ non-privileged, read-only against the host, minimal-footprint (~10m
 CPU/16Mi memory request), and self-cleaning (deleted immediately after
 use, plus tracked for best-effort cleanup on exit). It only samples
 standard OS monitoring commands for a few seconds per node to evaluate
-current CPU / memory / disk / NFS I/O load. If neither debug-pod nor SSH
-is usable, per-node figures fall back to node-description/pod-allocation
-data from kubectl alone, clearly labelled as such.
+current CPU / memory / disk / NFS I/O load. Falls back automatically,
+per host: debug-pod -> SSH (as the current user, never assumed root) ->
+node-description/pod-allocation data from kubectl alone (k8s nodes only)
+-> unavailable (clearly labelled at every tier, never silently blank).
 EOF
 }
 
@@ -246,13 +416,15 @@ check_prerequisites() {
   local missing=0
   require_cmd kubectl "install the kubectl CLI matching your cluster version (see https://kubernetes.io/docs/tasks/tools/)" || missing=1
 
-  # Only relevant to SSH mode - debug-pod (the default) needs no local ssh
-  # binary at all, just kubectl. If debug-pod later falls back to SSH
-  # (e.g. missing Pod-create RBAC) and ssh is ALSO missing here, that's
-  # handled at the fallback point in main() instead.
-  if [[ "$COLLECT_VIA_DEBUG_POD" -eq 0 && "$SKIP_SSH" -eq 0 ]]; then
+  # SSH is used unconditionally as the automatic second-tier fallback -
+  # for non-k8s hosts (e.g. a dedicated NFS server, which debug-pod can
+  # never reach since it isn't a schedulable node) it's the FIRST tier,
+  # and for k8s nodes it kicks in whenever --debug-pod fails or isn't
+  # selected. So its binary needs to be checked regardless of which mode
+  # is the default for this run - not just when --ssh was passed.
+  if [[ "$SKIP_SSH" -eq 0 ]]; then
     if ! command -v ssh >/dev/null 2>&1; then
-      log_warn "'ssh' was not found on this host. Falling back to kubectl/node-description metrics only."
+      log_warn "'ssh' was not found on this host. SSH-based fallback collection will be unavailable this run (debug-pod-capable nodes are unaffected; non-k8s hosts like NFS servers will show kubectl/node-description metrics only)."
       log_warn "  -> Install the openssh-clients package on this host if SSH-based node-level OS metrics are desired."
       SKIP_SSH=1
     fi
@@ -309,10 +481,14 @@ while [[ $# -gt 0 ]]; do
     -d|--ssh-domain) SSH_DOMAIN="${2:-}"; shift 2 ;;
     -n|--nodes) NODE_FILTER="${2:-}"; shift 2 ;;
     --skip-ssh) SKIP_SSH=1; shift ;;
+    --no-nfs-password) NFS_SSH_PASSWORD_PROMPT=0; shift ;;
     --ssh) COLLECT_VIA_DEBUG_POD=0; shift ;;
     --debug-pod) COLLECT_VIA_DEBUG_POD=1; shift ;;
     --debug-pod-image) DEBUG_POD_IMAGE="${2:-}"; shift 2 ;;
     --debug-pod-namespace) DEBUG_POD_NAMESPACE="${2:-}"; shift 2 ;;
+    --anonymize) ANONYMIZE_HOSTNAMES=1; shift ;;
+    --anon-prefix) ANON_PREFIX="${2:-}"; shift 2 ;;
+    --anon-map-dir) ANON_MAP_DIR="${2:-}"; shift 2 ;;
     -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
     -c|--config) shift 2 ;; # already handled above
     -*)
@@ -355,7 +531,7 @@ CSV_FILE="${REPORT_DIR}/nodes.csv"
 printf 'node,role,cpu_cap_cores,mem_cap_gb,kubectl_cpu_pct,kubectl_mem_pct,load_avg,cpu_used_pct,mem_used_pct,disk_used_pct,iostat_max_util_pct,cpu_steal_pct,nfs_avg_rtt_ms,hung_task_events,oom_events,metrics_source,ssh_mode\n' >"$CSV_FILE"
 
 report() {
-  printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
+  printf '%s\n' "$(redact "$*")" | tee -a "$SUMMARY_FILE"
 }
 
 # Appends a line to the Markdown report. Deliberately never receives ANSI
@@ -363,7 +539,7 @@ report() {
 # render correctly in plain-text viewers (e.g. Notepad on Windows, which
 # shows raw ANSI escapes as garbage) as well as any Markdown renderer.
 md() {
-  printf '%s\n' "$*" >>"$MD_FILE"
+  printf '%s\n' "$(redact "$*")" >>"$MD_FILE"
 }
 
 # Converts a CSV file (first line = header) into a GitHub-flavoured
@@ -467,6 +643,21 @@ discover_nodes() {
     log_err "No nodes discovered via kubectl (check --nodes filter if used). Aborting."
     exit 2
   fi
+
+  # Register each node's real identifiers (name, InternalIP, and the
+  # SSH_DOMAIN-based FQDN if configured) against one shared anon id per
+  # host BEFORE the summary line below - a no-op unless --anonymize is
+  # set (see redact()).
+  local i fqdn
+  for i in "${!NODE_NAMES[@]}"; do
+    anon_get_or_create "${NODE_NAMES[$i]}"
+    anon_alias "${NODE_IPS[$i]}" "$ANON_LAST"
+    fqdn=""
+    [[ -n "$SSH_DOMAIN" ]] && fqdn="${NODE_NAMES[$i]}.${SSH_DOMAIN}"
+    [[ -n "$fqdn" ]] && anon_alias "$fqdn" "$ANON_LAST"
+    [[ -n "$ANON_LAST" ]] && ANON_ROLE["$ANON_LAST"]="${NODE_ROLES[$i]}"
+  done
+
   log_ok "Discovered ${#NODE_NAMES[@]} node(s): $(join_sp "${NODE_NAMES[@]}")"
 }
 
@@ -484,6 +675,17 @@ discover_nfs_targets() {
   if [[ "${#NFS_TARGETS[@]}" -eq 0 ]]; then
     log_warn "No NFS-backed PersistentVolumes found via kubectl. NFS I/O will only be reported from mounts already present on each probed host."
   else
+    # Register each distinct NFS server's hostname/IP against a shared anon
+    # id (reusing an existing one if this server is also a k8s node) before
+    # the summary line below - a no-op unless --anonymize is set.
+    local nfs_line srv
+    for nfs_line in "${NFS_TARGETS[@]}"; do
+      srv="${nfs_line%% *}"
+      anon_get_or_create "$srv"
+      # Don't clobber a role already recorded for this id (e.g. a node
+      # that's also colocated as the NFS server keeps its real role).
+      [[ -n "$ANON_LAST" && -z "${ANON_ROLE[$ANON_LAST]:-}" ]] && ANON_ROLE["$ANON_LAST"]="nfs-storage"
+    done
     log_ok "NFS backend(s) in use: $(join_sp "${NFS_TARGETS[@]}")"
   fi
 }
@@ -622,9 +824,30 @@ SSH_OPTS=(
   # interactive auth methods so a misbehaving ProxyJump second hop (seen in
   # some OpenSSH builds - the outer BatchMode setting doesn't always reach
   # the final leg of a jumped connection) can never fall through to a live
-  # "password:" prompt. This script must never hang waiting on a human.
+  # "password:" prompt. This script must never hang waiting on a human -
+  # except the one deliberate, narrowly-scoped exception in
+  # SSH_OPTS_INTERACTIVE below.
   -o PasswordAuthentication=no
   -o KbdInteractiveAuthentication=no
+  -o ConnectTimeout=5
+  -o StrictHostKeyChecking=accept-new
+  -o LogLevel=ERROR
+  -o ControlMaster=auto
+  -o "ControlPath=${SSH_CONTROL_DIR}/%r@%h:%p"
+  -o ControlPersist=120
+)
+
+# Same as SSH_OPTS but without the batch/no-password restrictions - used
+# ONLY as a fallback for a dedicated NFS storage host whose key-based
+# access failed (see detect_ssh_mode()), and only when a human is
+# actually there to answer a prompt (NFS_SSH_PASSWORD_PROMPT and a real
+# controlling terminal - never for an unattended/cron run, and never for
+# a k8s node). Same ControlPath as SSH_OPTS on purpose: once this
+# succeeds (however it authenticates), the multiplexed connection it
+# establishes is transparently reused by every later BatchMode call to
+# the same host - the password is only ever asked for once per host per
+# run, right here, never re-entered for the actual data-collecting call.
+SSH_OPTS_INTERACTIVE=(
   -o ConnectTimeout=5
   -o StrictHostKeyChecking=accept-new
   -o LogLevel=ERROR
@@ -657,6 +880,26 @@ _ssh_jump() {
   "${cmd[@]}" "$@"
 }
 
+# Interactive counterparts (SSH_OPTS_INTERACTIVE, no BatchMode) - see
+# detect_ssh_mode()'s NFS password-prompt fallback. Deliberately never
+# redirect stdout/stderr: that's exactly where ssh's own "Password:"
+# prompt needs to go for a human to see and answer it.
+_ssh_direct_interactive() {
+  local host="$1"; shift
+  local -a cmd=(ssh "${SSH_OPTS_INTERACTIVE[@]}")
+  [[ -n "$SSH_KEY" ]] && cmd+=(-i "$SSH_KEY")
+  cmd+=("${SSH_USER}@${host}")
+  "${cmd[@]}" "$@"
+}
+
+_ssh_jump_interactive() {
+  local host="$1"; shift
+  local -a cmd=(ssh "${SSH_OPTS_INTERACTIVE[@]}" -J "${SSH_USER}@${ENTRY_HOST}")
+  [[ -n "$SSH_KEY" ]] && cmd+=(-i "$SSH_KEY")
+  cmd+=("${SSH_USER}@${host}")
+  "${cmd[@]}" "$@"
+}
+
 # Detects (once per distinct host, memoised) whether the supplied host
 # string is this same machine - e.g. this script is commonly run directly
 # on the bastion/NFS host, and that same host is often ALSO the NFS server
@@ -683,7 +926,7 @@ is_host_local() {
   [[ "${HOST_IS_LOCAL_CACHE[$host]}" == "1" ]]
 }
 
-# detect_ssh_mode <cache_key> <ip> [preferred_fqdn]
+# detect_ssh_mode <cache_key> <ip> [preferred_fqdn] [role]
 #
 # If the target itself is this machine, skip SSH entirely (mode "local").
 # Otherwise tries, in order: a preferred FQDN (e.g. "<node-name>.<ssh-
@@ -693,8 +936,18 @@ is_host_local() {
 # at least one real cluster) the InternalIP via an SSH jump through
 # ENTRY_HOST. The winning host/mode is cached under <cache_key> so later
 # calls for the same host reuse it instead of re-probing.
+#
+# If all three key-based attempts fail AND <role> is "nfs-storage", retry
+# the same three attempts once more with interactive (password-capable)
+# SSH options - but ONLY when a human is actually attended to answer a
+# prompt (NFS_SSH_PASSWORD_PROMPT and a real controlling terminal).
+# Dedicated NFS servers are routinely locked down differently from
+# cluster nodes precisely because they can hold sensitive data - no
+# automated/key-based access at all - so treating a key-based failure
+# there as final would mean never getting OS-level data from it. k8s
+# nodes never get this treatment: they're expected to be automatable.
 detect_ssh_mode() {
-  local key="$1" ip="$2" preferred="${3:-}"
+  local key="$1" ip="$2" preferred="${3:-}" role="${4:-}"
   if [[ -n "${NODE_SSH_MODE[$key]:-}" ]]; then
     return 0
   fi
@@ -708,6 +961,18 @@ detect_ssh_mode() {
     NODE_SSH_MODE["$key"]="direct-ip"; NODE_SSH_HOST["$key"]="$ip"
   elif ! is_host_local "$ENTRY_HOST" && _ssh_jump "$ip" true >/dev/null 2>&1; then
     NODE_SSH_MODE["$key"]="jump"; NODE_SSH_HOST["$key"]="$ip"
+  elif [[ "$role" == "nfs-storage" && "$NFS_SSH_PASSWORD_PROMPT" -eq 1 && -t 0 ]]; then
+    log_info "Host ${key}: key-based SSH failed - NFS servers commonly restrict automated access since they can hold sensitive data. You may be prompted for a password now (Ctrl-C to skip, or re-run with --no-nfs-password to skip this automatically)..."
+    if [[ -n "$preferred" ]] && _ssh_direct_interactive "$preferred" true; then
+      NODE_SSH_MODE["$key"]="direct-fqdn"; NODE_SSH_HOST["$key"]="$preferred"
+    elif _ssh_direct_interactive "$ip" true; then
+      NODE_SSH_MODE["$key"]="direct-ip"; NODE_SSH_HOST["$key"]="$ip"
+    elif ! is_host_local "$ENTRY_HOST" && _ssh_jump_interactive "$ip" true; then
+      NODE_SSH_MODE["$key"]="jump"; NODE_SSH_HOST["$key"]="$ip"
+    else
+      log_warn "Host ${key}: password-based SSH also failed (or was cancelled)."
+      NODE_SSH_MODE["$key"]="none"; NODE_SSH_HOST["$key"]=""
+    fi
   else
     NODE_SSH_MODE["$key"]="none"; NODE_SSH_HOST["$key"]=""
   fi
@@ -756,6 +1021,15 @@ remote_exec_script() {
 # per-pod delete runs.
 # ---------------------------------------------------------------------------
 declare -a CREATED_DEBUG_PODS=()
+# Set by create_debug_pod() on every attempt so a failure can be logged
+# with exactly what was run, not just "it failed". Safe as plain globals:
+# read back only from within the same fetch_debug_pod_probe() call that
+# set them, never across the command-substitution subshell boundary a
+# caller invokes that function through (see fetch_debug_pod_probe()'s
+# own comment for why that boundary matters here).
+DEBUG_POD_LAST_CMD=""
+DEBUG_POD_LAST_MANIFEST=""
+DEBUG_POD_LAST_OUTPUT=""
 
 cleanup_debug_pods() {
   local p
@@ -779,7 +1053,7 @@ sanitize_pod_name() {
 create_debug_pod() {
   local node="$1" pod_name="$2"
   CREATED_DEBUG_PODS+=("$pod_name")
-  cat <<EOF | kube create -f - >/dev/null 2>&1
+  DEBUG_POD_LAST_MANIFEST="$(cat <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
@@ -821,6 +1095,12 @@ spec:
       hostPath:
         path: /
 EOF
+)"
+  # Captured (not discarded) so a create failure can be logged with
+  # exactly what was run and what kubectl said, instead of just "it
+  # failed" - see fetch_debug_pod_probe()'s error handling below.
+  DEBUG_POD_LAST_CMD="kubectl create -f - (namespace: ${DEBUG_POD_NAMESPACE}, image: ${DEBUG_POD_IMAGE}, node: ${node})"
+  DEBUG_POD_LAST_OUTPUT="$(printf '%s' "$DEBUG_POD_LAST_MANIFEST" | kube create -f - 2>&1)"
 }
 
 # wait_debug_pod_ready <pod_name> <timeout_seconds>
@@ -870,27 +1150,60 @@ check_debug_pod_permissions() {
 
 # fetch_debug_pod_probe <node> - creates the probe Pod, execs the probe
 # script into it (stdin, same "bash -s"-style approach as SSH), captures
-# output, deletes the Pod, and returns the raw probe text. Prints nothing
-# and returns 1 if the Pod never became Ready in time.
+# output, deletes the Pod, and returns the raw probe text. On failure,
+# prints a diagnostic (the exact command attempted, plus whatever
+# kubectl/the pod said) to stdout and returns 1 - deliberately via stdout
+# rather than a global variable: every caller invokes this through a
+# "raw=$(fetch_debug_pod_probe ...)" command substitution, which runs in a
+# subshell, so a global variable set in here would never be visible back
+# in the caller - only stdout (what the substitution actually captures)
+# survives that boundary.
 fetch_debug_pod_probe() {
-  local node="$1" pod_name raw
-  pod_name="dxo2-probe-$(sanitize_pod_name "$node")-${RUN_TS}"
+  local node="$1" pod_name raw exec_cmd
+  # sanitize_pod_name() must cover the WHOLE name, not just $node - RUN_TS
+  # ("%Y%m%d_%H%M%S") contains an underscore, which is not valid in a
+  # Kubernetes object name (RFC 1123 subdomain: lowercase alphanumeric,
+  # '-', '.' only). Sanitizing just $node left that underscore in place,
+  # so kubectl rejected every create with "metadata.name: Invalid value"
+  # - always, on every cluster, regardless of RBAC/PodSecurity/image -
+  # silently, since the create error output used to be discarded.
+  pod_name="$(sanitize_pod_name "dxo2-probe-${node}-${RUN_TS}")"
   [[ ${#pod_name} -gt 250 ]] && pod_name="${pod_name:0:250}"
+  pod_name="${pod_name%-}"
 
   if ! create_debug_pod "$node" "$pod_name"; then
     log_warn "Failed to create debug pod on node '${node}' (RBAC? PodSecurity policy? image pull?)."
+    log_warn "  -> Command attempted: ${DEBUG_POD_LAST_CMD}"
+    [[ -n "$DEBUG_POD_LAST_OUTPUT" ]] && log_warn "  -> kubectl said: ${DEBUG_POD_LAST_OUTPUT}"
     delete_debug_pod "$pod_name"
+    printf 'debug-pod CREATE failed on node %s\ncommand: %s\nmanifest sent:\n%s\nkubectl output:\n%s\n' \
+      "$node" "$DEBUG_POD_LAST_CMD" "$DEBUG_POD_LAST_MANIFEST" "$DEBUG_POD_LAST_OUTPUT"
     return 1
   fi
 
   if ! wait_debug_pod_ready "$pod_name" "$DEBUG_POD_TIMEOUT_SECONDS"; then
-    log_warn "Debug pod on node '${node}' did not become Ready within ${DEBUG_POD_TIMEOUT_SECONDS}s - skipping (see 'kubectl describe pod ${pod_name} -n ${DEBUG_POD_NAMESPACE}' if it's still around)."
+    local last_phase describe_cmd
+    last_phase="$(kube get pod "$pod_name" -n "$DEBUG_POD_NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || echo unknown)"
+    describe_cmd="kubectl describe pod ${pod_name} -n ${DEBUG_POD_NAMESPACE}"
+    log_warn "Debug pod on node '${node}' did not become Ready within ${DEBUG_POD_TIMEOUT_SECONDS}s (last phase: ${last_phase}) - skipping (see '${describe_cmd}' if it's still around)."
+    log_warn "  -> Command attempted: ${DEBUG_POD_LAST_CMD}"
     delete_debug_pod "$pod_name"
+    printf 'debug-pod on node %s did not become Ready within %ss (last phase: %s)\ncommand: %s\nmanifest sent:\n%s\ndescribe manually: %s\n' \
+      "$node" "$DEBUG_POD_TIMEOUT_SECONDS" "$last_phase" "$DEBUG_POD_LAST_CMD" "$DEBUG_POD_LAST_MANIFEST" "$describe_cmd"
     return 1
   fi
 
+  exec_cmd="kubectl exec -i ${pod_name} -n ${DEBUG_POD_NAMESPACE} -- sh -s"
   if ! raw="$(printf '%s' "$(build_debug_pod_probe)" | kube exec -i "$pod_name" -n "$DEBUG_POD_NAMESPACE" -- sh -s 2>&1)"; then
     log_warn "Host ${node}: debug-pod exec failed - raw output (if any) captured for review."
+    log_warn "  -> Command attempted: ${exec_cmd}"
+    delete_debug_pod "$pod_name"
+    # A failed exec's stdout/stderr is a kubectl error message, not probe
+    # data - previously this still fell through and got treated as a
+    # successful collection (parsed as all-NA metrics instead of falling
+    # back to SSH). Report it as the failure it is.
+    printf 'debug-pod EXEC failed on node %s\ncommand: %s\noutput:\n%s\n' "$node" "$exec_cmd" "$raw"
+    return 1
   fi
   delete_debug_pod "$pod_name"
   printf '%s' "$raw"
@@ -1058,8 +1371,19 @@ fi
 
 echo "###DF###"
 if command -v df >/dev/null 2>&1; then
-  df -h /host 2>/dev/null
-  echo "(host root filesystem only via this collection method - other host mounts are not visible)"
+  df_out="$(df -h /host 2>&1)"
+  if ! printf '%s' "$df_out" | grep -q '%'; then
+    # "-h" may not be supported by every busybox build, or /host may not
+    # be mounted as expected - fall back to plain POSIX df, which still
+    # reports Use% regardless of block-size units, before giving up.
+    df_out="$(df /host 2>&1)"
+  fi
+  if printf '%s' "$df_out" | grep -q '%'; then
+    printf '%s\n' "$df_out"
+    echo "(host root filesystem only via this collection method - other host mounts are not visible)"
+  else
+    echo "MISSING: 'df /host' produced no usable output - is /host actually mounted? (${df_out})"
+  fi
 else
   echo "MISSING: 'df' not available in this image"
 fi
@@ -1173,7 +1497,7 @@ colourize_pct() {
 }
 
 write_csv_row() {
-  printf '%s\n' "$*" >>"$CSV_FILE"
+  printf '%s\n' "$(redact "$*")" >>"$CSV_FILE"
 }
 
 # Strips ANSI colour escapes - used when embedding otherwise-colourized
@@ -1325,17 +1649,41 @@ collect_host_metrics() {
   local name="$1" ip="$2" role="$3"
   local cpu_cap="${4:-NA}" mem_cap_gb="${5:-NA}" preferred="${6:-}" k8s_node="${7:-}"
   local ssh_mode="none" raw="" already_fetched=0
+  # Computed once, up front: REDACT_MAP is fully built by the time any
+  # host is collected (both discovery passes register their hosts before
+  # main() ever calls this function) - safe to resolve the anonymized
+  # filename this host's raw log will be written under right away.
+  local raw_name; raw_name="$(redact "$name")"
+  # Set below on a debug-pod failure and carried through to whichever raw
+  # log this host ends up with (SSH success, or the Tier 3 fallback) -
+  # otherwise a subsequent successful SSH probe would silently overwrite
+  # the only record of what the debug-pod attempt actually ran and failed
+  # on, leaving only the terser log_warn line in run.log to explain why.
+  local debug_pod_failure_detail=""
 
   if [[ "$COLLECT_VIA_DEBUG_POD" -eq 1 && -n "$k8s_node" ]]; then
     log_info "Host ${name}: collecting OS-level metrics via a short-lived busybox debug pod on node '${k8s_node}' (no SSH)..."
     if raw="$(fetch_debug_pod_probe "$k8s_node")"; then
       ssh_mode="debug-pod"
+      already_fetched=1
     else
-      ssh_mode="none"
+      # fetch_debug_pod_probe() prints its failure diagnostic (the exact
+      # command attempted, plus kubectl/pod output) to stdout, which is
+      # exactly what this command substitution just captured into $raw -
+      # save it before $raw gets overwritten by whatever tier runs next.
+      debug_pod_failure_detail="$raw"
+      if [[ "$SKIP_SSH" -eq 0 ]]; then
+        log_warn "Host ${name}: debug-pod collection failed on node '${k8s_node}' - automatically falling back to SSH (as '${SSH_USER}') for OS-level metrics..."
+      fi
     fi
-    already_fetched=1
-  elif [[ "$SKIP_SSH" -eq 0 ]]; then
-    detect_ssh_mode "$name" "$ip" "$preferred"
+  fi
+
+  # Reached whenever debug-pod wasn't attempted at all (non-k8s hosts like
+  # a dedicated NFS server, or --ssh/COLLECT_VIA_DEBUG_POD=0), or was
+  # attempted but failed above - SSH (as the current user, never assumed
+  # root) is the automatic second tier for every host, not just nodes.
+  if [[ "$ssh_mode" != "debug-pod" && "$SKIP_SSH" -eq 0 ]]; then
+    detect_ssh_mode "$name" "$ip" "$preferred" "$role"
     ssh_mode="${NODE_SSH_MODE[$name]}"
   fi
 
@@ -1365,7 +1713,10 @@ collect_host_metrics() {
     else
       log_warn "Host ${name} (${ip}): no OS-level metrics available - recording kubectl-derived metrics only."
     fi
-    printf 'No OS-level probe attempted or available for %s (%s)\n' "$name" "$ip" >"${RAW_DIR}/${name}.log"
+    {
+      [[ -n "$debug_pod_failure_detail" ]] && printf '%s\n---\n' "$(redact "$debug_pod_failure_detail")"
+      printf 'No OS-level probe attempted or available for %s (%s)\n' "$(redact "$name")" "$(redact "$ip")"
+    } >"${RAW_DIR}/${raw_name}.log"
     write_csv_row "${name},${role},${cpu_cap},${mem_cap_gb},${KTOP_CPU_PCT[$name]:-NA},${KTOP_MEM_PCT[$name]:-NA},NA,${alloc_cpu_pct},${alloc_mem_pct},${alloc_disk_pct},NA,NA,NA,NA,NA,${metrics_source},${fallback_ssh_mode}"
     if [[ "$metrics_source" == "allocated" ]]; then
       report "  ${name} (${role}): allocated (requested by pods, NOT measured) - cpu=$(colourize_pct "$alloc_cpu_pct" "$CPU_WARN_PCT" "$CPU_CRIT_PCT") mem=$(colourize_pct "$alloc_mem_pct" "$MEM_WARN_PCT" "$MEM_CRIT_PCT") disk=$(colourize_pct "$alloc_disk_pct" "$DISK_WARN_PCT" "$DISK_CRIT_PCT")"
@@ -1385,7 +1736,10 @@ collect_host_metrics() {
       log_warn "Host ${name} (${ip}): remote probe command failed - raw output (if any) saved for review."
     fi
   fi
-  printf '%s\n' "$raw" >"${RAW_DIR}/${name}.log"
+  {
+    [[ -n "$debug_pod_failure_detail" ]] && printf '%s\n---\n' "$(redact "$debug_pod_failure_detail")"
+    printf '%s\n' "$(redact "$raw")"
+  } >"${RAW_DIR}/${raw_name}.log"
 
   local loadavg mem_total mem_avail mem_used_pct cpu_used_pct disk_max_pct steal_pct nfs_rtt hung_n oom_n iostat_max_util
 
@@ -1403,13 +1757,18 @@ collect_host_metrics() {
     mem_used_pct="NA"
   fi
 
-  # Scans every field for a bare "NN%" token rather than assuming a fixed
-  # column index - `df -hT` (SSH path) and busybox's plain `df -h` (no -T
-  # support, --debug-pod path) put the Use% column in different positions,
-  # and this works for both without needing a mode-specific parser.
+  # Scans every field for a bare "NN%" (or "NN.N%") token rather than
+  # assuming a fixed column index - `df -hT` (SSH path) and busybox's plain
+  # `df -h` (no -T support, --debug-pod path) put the Use% column in
+  # different positions, and this works for both without needing a
+  # mode-specific parser. No NR==1 header-skip: the header's own "Use%"
+  # field never matches this numeric-only regex, so skipping a line
+  # positionally isn't needed - and was actively wrong for --debug-pod,
+  # where a failed/empty `df` leaves only a single non-header annotation
+  # line in this section, which NR==1 was discarding before any data
+  # could be scanned.
   disk_max_pct="$(parse_section "$raw" DF | awk '
-    NR==1 { next }
-    { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+%$/) { v=$i; gsub("%","",v); if (v+0>m) m=v+0 } }
+    { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+(\.[0-9]+)?%$/) { v=$i; gsub("%","",v); if (v+0>m) m=v+0 } }
     END { if (m=="") print "NA"; else print m+0 }
   ')"
   [[ -z "$disk_max_pct" ]] && disk_max_pct="NA"
@@ -1517,6 +1876,7 @@ main() {
   report " Entry point supplied      : ${ENTRY_HOST}"
   report " SSH node-level collection : $([[ $SKIP_SSH -eq 1 ]] && echo "disabled (--skip-ssh)" || echo "enabled (user: ${SSH_USER})")"
   report " Report directory          : ${REPORT_DIR}"
+  report " Anonymization             : $([[ $ANONYMIZE_HOSTNAMES -eq 1 ]] && echo "enabled - real identities in ${ANON_MAP_DIR}, NOT in this report" || echo "disabled (--anonymize to enable)")"
   report "======================================================================"
 
   md "# DX O2 Infrastructure Evaluation"
@@ -1525,11 +1885,13 @@ main() {
   md "- **Entry point supplied:** ${ENTRY_HOST}"
   md "- **SSH node-level collection:** $([[ $SKIP_SSH -eq 1 ]] && echo "disabled (--skip-ssh)" || echo "enabled (user: ${SSH_USER})")"
   md "- **Report directory:** \`${REPORT_DIR}\`"
+  md "- **Anonymization:** $([[ $ANONYMIZE_HOSTNAMES -eq 1 ]] && echo "enabled - node/host names and IPs replaced with \\\`${ANON_PREFIX}N\\\` labels" || echo "disabled")"
 
   check_prerequisites
   verify_cluster_reachable
   discover_nodes
   discover_nfs_targets
+  write_anon_map_file
   collect_cluster_top
   collect_pod_resource_totals
   compute_cluster_totals
@@ -1657,6 +2019,7 @@ main() {
         looked_up="$(resolve_host_ip "$server")"
         [[ -n "$looked_up" ]] && resolved_ip="$looked_up"
       fi
+      anon_alias "$resolved_ip" "${REDACT_MAP[$server]:-}"
       if [[ -n "${probed[$resolved_ip]:-}" ]]; then
         log_info "NFS server ${server} was already probed (either it's also a k8s node, or another export path on the same server was already checked) - skipping duplicate SSH."
         continue

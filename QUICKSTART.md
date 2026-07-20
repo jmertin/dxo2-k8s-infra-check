@@ -91,19 +91,59 @@ If `--debug-pod`'s permission check fails, this happens automatically
 for the rest of that run anyway - `--ssh` is only needed if you want to
 skip straight to SSH without waiting for that check.
 
+### NFS server has no key-based SSH set up? You'll be prompted
+
+NFS servers commonly restrict SSH differently from cluster nodes - often
+no automated/key-based access at all, since they can hold sensitive
+data. If key-based SSH to the NFS server fails and you're running this
+interactively, you'll simply be asked for a password:
+
+```
+[INFO] ... - Host nfs1.example.com: key-based SSH failed - NFS servers
+commonly restrict automated access since they can hold sensitive data.
+You may be prompted for a password now...
+nfs1.example.com's password:
+```
+
+Enter it once - it's reused automatically for the actual data collection
+right after. This never happens for a k8s node, and never happens on an
+unattended/cron run (no terminal to prompt). Pass `--no-nfs-password` if
+you'd rather it never even try and go straight to the fallback instead.
+
+### Customer doesn't want real hostnames in the report? Use --anonymize
+
+```sh
+./dxo2_infra_eval.sh <entry-host> --anonymize
+```
+
+Every node/IP/NFS-server identifier becomes `node1`, `node2`, ... across
+the console, `run.log`, `summary.txt`/`summary.md`, `nodes.csv`, and
+`raw/<host>.log`. Look in `dxo2_infra_eval_node_maps/node_map_<timestamp>.
+txt` (NOT inside `dxo2_infra_eval_reports/`) when you need to translate a
+label back to the real host - e.g. someone asks about `node13` and you
+need to know which physical machine that actually is. Keep that file to
+yourself; it's the only thing that reverses the anonymization, and it's
+already `.gitignore`'d and `chmod 600`'d for that reason.
+
 ### Troubleshooting
 
 - `kubectl` errors immediately -> your kubeconfig isn't pointed at the
   cluster, or the API isn't reachable from this machine.
 - A node shows `metrics_source=allocated` in `nodes.csv` -> neither the
-  default debug-pod nor SSH worked for that node, so CPU/Mem/Disk are
-  showing what pods have *requested* from the node's own description
-  (see "Per-node allocated pod resources" in the report), not measured
-  OS usage - check the warnings above it for why (RBAC? no SSH keys?).
-- A node shows `metrics_source=unavailable`/`ssh_mode=unreachable` with
-  no numbers at all -> that host isn't a cluster member (e.g. a
-  dedicated NFS server) and none of the three collection tiers apply;
-  only `kubectl`-derived figures (if any) are shown.
+  default debug-pod nor its automatic SSH fallback worked for that node,
+  so CPU/Mem/Disk are showing what pods have *requested* from the node's
+  own description (see "Per-node allocated pod resources" in the
+  report), not measured OS usage - check the warnings above it for why
+  (RBAC? debug-pod taint/PSP/image-pull issue? no SSH keys?).
+- A dedicated NFS server (or any other non-k8s host) shows
+  `metrics_source=unavailable`/`ssh_mode=unreachable` with no numbers at
+  all -> debug-pod never applies there (it isn't a schedulable cluster
+  node), so SSH is the *only* collection method for it, and both the
+  key-based attempt AND the interactive password prompt (see above) -
+  if one was even offered - failed too. Check the warning above it: no
+  `ssh` binary on the machine running this script, wrong password, or
+  it's genuinely unreachable from here. Fix the SSH path and re-run;
+  there's no further fallback for a non-k8s host once SSH doesn't work.
 - A metric column shows `NA` -> the tool that feeds it (e.g. `sysstat` for
   `iostat`/`mpstat`, `nfs-utils` for `nfsiostat`) isn't installed on that
   node. The script tells you which package to ask the node admin to add;
