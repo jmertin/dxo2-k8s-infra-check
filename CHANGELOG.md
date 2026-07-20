@@ -532,3 +532,42 @@ documented OpenSSH behavior (same `ControlPath` on both option sets) but
 couldn't be exercised end-to-end here, since faking real SSH multiplexing
 would require an actual sshd - worth confirming on a real NFS server
 with password-only access during the next live test.
+
+2026-07-20 - Added `--anonymize` to `dxo2_services_check.sh`, porting the
+same design already shipped in `dxo2_infra_eval.sh` to this script's own
+identifiers (component/workload/PVC names instead of node names/IPs).
+- Same `redact()`/`REDACT_MAP`/`rebuild_redact_key_order()` machinery,
+  wired into `report()`/`md()`/`log_info/ok/warn/err()` and a new
+  `write_csv_row()` (replacing a direct `printf >>"$PODS_CSV"`).
+  Registration happens in `register_component()` (pods),
+  `collect_workloads()`, and `collect_pvcs()` - a workload whose name
+  matches an already-registered component (the common case) reuses that
+  id instead of minting a duplicate. Per-pod logs fetched via
+  `--logs-tail` are anonymized in both filename and content, same
+  pattern as `dxo2_infra_eval.sh`'s raw per-host logs.
+- New flags `--anonymize`/`--anon-prefix`/`--anon-map-dir` (config:
+  `ANONYMIZE_NAMES`, `ANON_PREFIX` default `component`, `ANON_MAP_DIR`
+  default a `dxo2_services_check_anon_maps/` directory sibling to
+  `dxo2_services_check_reports/`, git-ignored, `chmod 600`'d - same
+  safety properties as the infra script's node map).
+- Found and fixed a real bug while testing: the static
+  `KNOWN_DXI_COMPONENTS` reference list (well-known public DX O2 chart
+  names, not customer data) was getting silently mangled whenever a
+  customer's real component name happened to collide with a substring of
+  it (e.g. a real `oi-shared` component causing the reference list's own
+  `oi-shared` token to be rewritten to that component's anon id too),
+  since it was being printed through the same `report()`/`md()` that
+  now redact everything. Added `report_raw()`/`md_raw()` - deliberate,
+  named exceptions that skip `redact()` - for this one static,
+  non-customer reference list only.
+- Updated the script's own header comment, `--help`, `README.md`,
+  `QUICKSTART.md`, `dxo2_services_check.conf.example`, and `.gitignore`.
+
+Verified with a mocked `kubectl` (pods/deployment/statefulset/pvc/logs)
+covering: a component with real name colliding with the static reference
+list (confirmed the fix - list stays unredacted, `pods.csv`/console
+correctly show the anon label instead); PVC and workload names correctly
+reusing an existing component's anon id where applicable; per-pod log
+content anonymized (a fetched log line referencing a real PVC name by
+substring, confirmed redacted); a full run with `--anonymize` unset
+confirming zero regression (real names throughout, unchanged exit code).

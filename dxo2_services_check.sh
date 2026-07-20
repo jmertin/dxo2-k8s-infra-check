@@ -19,6 +19,13 @@
 #                 - `kubectl logs` is only used when explicitly requested
 #                   via --logs-tail, and only against pods already flagged
 #                   unhealthy - still read-only, just opt-in.
+#                 - --anonymize replaces every real component/workload/PVC
+#                   name with a "componentN" label throughout the report
+#                   (console, run.log, summary.txt/md, pods.csv, per-pod
+#                   logs), for output that will be shared with someone who
+#                   shouldn't see real service naming. Off by default; the
+#                   real-identity lookup table is written OUTSIDE the
+#                   report directory.
 #
 # Context:      DX O2's own "Cluster Management > Services" UI page shows a
 #               curated list of internal services (e.g. NASS, Metadata,
@@ -69,6 +76,14 @@ LOGS_TAIL=0
 EVENTS_LIMIT=20
 RESTART_WARN_COUNT=5
 
+# Anonymization: replaces real component/workload/PVC names with a plain
+# "${ANON_PREFIX}N" label everywhere in the report/log output - for runs
+# whose output goes to a customer/support ticket that shouldn't show real
+# service/product naming. Off by default. See --anonymize in --help.
+ANONYMIZE_NAMES=0
+ANON_PREFIX="component"
+ANON_MAP_DIR="${SCRIPT_DIR}/dxo2_services_check_anon_maps"
+
 # Known DX O2 on-prem Helm chart/component names, for informational
 # cross-reference only (observed during an actual installation - see
 # README.md). This script does NOT require pods to match these names and
@@ -90,24 +105,123 @@ ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
 join_sp() { local IFS=' '; printf '%s' "$*"; }
 
+# ---------------------------------------------------------------------------
+# Anonymization (--anonymize): same design as dxo2_infra_eval.sh's - a
+# single real-string -> "componentN" substitution map applied at every
+# output boundary (log_*/report/md/write_csv_row/per-pod log writes)
+# rather than at each individual call site that builds a message
+# containing a real component/workload/PVC name. Left empty (and
+# redact() a plain passthrough) unless --anonymize is set, so this costs
+# nothing on a normal run.
+# ---------------------------------------------------------------------------
+declare -A REDACT_MAP=()
+declare -a REDACT_KEYS_SORTED=()
+declare -A ANON_KIND=()
+ANON_COUNTER=0
+ANON_LAST=""
+
+rebuild_redact_key_order() {
+  REDACT_KEYS_SORTED=()
+  local key
+  while IFS= read -r key; do
+    REDACT_KEYS_SORTED+=("$key")
+  done < <(printf '%s\n' "${!REDACT_MAP[@]}" | awk '{print length, $0}' | sort -rn | cut -d' ' -f2-)
+}
+
+# anon_get_or_create <real-string> [kind] - looks up (or lazily creates)
+# the anon id for one real name; result left in $ANON_LAST. No-op (never
+# creates an id) unless --anonymize is set.
+anon_get_or_create() {
+  local key="$1" kind="${2:-}"
+  [[ "$ANONYMIZE_NAMES" -eq 1 && -n "$key" ]] || { ANON_LAST=""; return 0; }
+  if [[ -z "${REDACT_MAP[$key]:-}" ]]; then
+    ANON_COUNTER=$((ANON_COUNTER + 1))
+    REDACT_MAP["$key"]="${ANON_PREFIX}${ANON_COUNTER}"
+    rebuild_redact_key_order
+  fi
+  ANON_LAST="${REDACT_MAP[$key]}"
+  [[ -n "$kind" && -z "${ANON_KIND[$ANON_LAST]:-}" ]] && ANON_KIND["$ANON_LAST"]="$kind"
+}
+
+# redact <text> - substitutes every known real identifier in <text> with
+# its anon id. Plain literal substring replacement (bash ${//}), longest
+# key first so a shorter real string that's a substring of a longer one
+# never gets replaced before the longer one has already been consumed -
+# this also means a component name embedded inside a pod name (or an
+# event message mentioning it) gets caught automatically, not just an
+# exact-match field.
+redact() {
+  local text="$1"
+  [[ "$ANONYMIZE_NAMES" -eq 1 && "${#REDACT_MAP[@]}" -gt 0 ]] || { printf '%s' "$text"; return 0; }
+  local key
+  for key in "${REDACT_KEYS_SORTED[@]}"; do
+    text="${text//$key/${REDACT_MAP[$key]}}"
+  done
+  printf '%s' "$text"
+}
+
+# write_anon_map_file - writes the real-identity lookup table an operator
+# needs to answer "what is component7, really?" - deliberately OUTSIDE
+# REPORT_DIR (default: a sibling "dxo2_services_check_anon_maps/"
+# directory next to dxo2_services_check_reports/, not nested inside it)
+# so the report directory stays safe to hand to whoever shouldn't see
+# real component/workload/PVC names.
+write_anon_map_file() {
+  [[ "$ANONYMIZE_NAMES" -eq 1 && "${#REDACT_MAP[@]}" -gt 0 ]] || return 0
+  mkdir -p "$ANON_MAP_DIR"
+  local map_file="${ANON_MAP_DIR}/anon_map_${RUN_TS}.txt"
+
+  local -A by_anon=()
+  local key anon
+  for key in "${!REDACT_MAP[@]}"; do
+    anon="${REDACT_MAP[$key]}"
+    if [[ -n "${by_anon[$anon]:-}" ]]; then
+      by_anon["$anon"]="${by_anon[$anon]}, ${key}"
+    else
+      by_anon["$anon"]="$key"
+    fi
+  done
+
+  {
+    printf '# DX O2 Services Health Check - anonymization mapping\n'
+    printf '# Run: %s\n' "$RUN_TS"
+    printf '# Report directory: %s\n' "$REPORT_DIR"
+    printf '#\n'
+    printf '# KEEP THIS FILE PRIVATE. It re-identifies every "%sN" label used\n' "$ANON_PREFIX"
+    printf '# throughout the accompanying report. Do not share it alongside the\n'
+    printf '# report directory, and never commit it to version control.\n'
+    printf '#\n'
+    printf '%-14s %-10s %s\n' "anon_id" "kind" "real_identifiers"
+    for anon in $(printf '%s\n' "${!by_anon[@]}" | sort -V); do
+      printf '%-14s %-10s %s\n' "$anon" "${ANON_KIND[$anon]:-unknown}" "${by_anon[$anon]}"
+    done
+  } >"$map_file"
+  chmod 600 "$map_file" 2>/dev/null || true
+  log_ok "Anonymization enabled: component/workload/PVC names in this report are now '${ANON_PREFIX}N' labels. Real identities saved to ${map_file} - kept OUTSIDE the report directory; never share or commit that file."
+}
+
 log_info() {
-  printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$*"
-  [[ -n "${LOG_FILE:-}" ]] && printf '[INFO] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[INFO]%s %s - %s\n' "$C_BLU" "$C_RST" "$(ts)" "$msg"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[INFO] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 log_ok() {
-  printf '%s[ OK ]%s %s - %s\n' "$C_GRN" "$C_RST" "$(ts)" "$*"
-  [[ -n "${LOG_FILE:-}" ]] && printf '[ OK ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[ OK ]%s %s - %s\n' "$C_GRN" "$C_RST" "$(ts)" "$msg"
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ OK ] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 log_warn() {
-  printf '%s[WARN]%s %s - %s\n' "$C_YEL" "$C_RST" "$(ts)" "$*" >&2
-  [[ -n "${LOG_FILE:-}" ]] && printf '[WARN] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[WARN]%s %s - %s\n' "$C_YEL" "$C_RST" "$(ts)" "$msg" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[WARN] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 log_err() {
-  printf '%s[ERR ]%s %s - %s\n' "$C_RED" "$C_RST" "$(ts)" "$*" >&2
-  [[ -n "${LOG_FILE:-}" ]] && printf '[ERR ] %s - %s\n' "$(ts)" "$*" >>"$LOG_FILE"
+  local msg; msg="$(redact "$*")"
+  printf '%s[ERR ]%s %s - %s\n' "$C_RED" "$C_RST" "$(ts)" "$msg" >&2
+  [[ -n "${LOG_FILE:-}" ]] && printf '[ERR ] %s - %s\n' "$(ts)" "$msg" >>"$LOG_FILE"
   return 0
 }
 
@@ -133,6 +247,18 @@ Options:
   -c, --config <path>      Config file to source (default: ${CONFIG_FILE})
   -l, --logs-tail <N>      Fetch the last N log lines (read-only) for every
                             unhealthy (CRIT) pod found - disabled by default (0)
+
+  --anonymize replaces every real component/workload/PVC name with a
+  plain "${ANON_PREFIX}N" label everywhere in the report/log output - for
+  runs whose output will be shared with someone who shouldn't see real
+  service/product naming. A lookup table re-identifying every label is
+  written OUTSIDE the report directory so it's never accidentally shared
+  alongside it:
+      --anonymize            Enable anonymized component/workload/PVC labels
+      --anon-prefix <text>   Label prefix (default: ${ANON_PREFIX}) -> "${ANON_PREFIX}1", "${ANON_PREFIX}2", ...
+      --anon-map-dir <path>  Where to write the real-identity lookup table
+                            (default: ${ANON_MAP_DIR})
+
   -h, --help                Show this help and exit
 
 Safety: READ-ONLY. Only 'kubectl get' and, if --logs-tail is used, read-only
@@ -186,6 +312,9 @@ while [[ $# -gt 0 ]]; do
     -k|--kubeconfig) KUBECONFIG_ARG="${2:-}"; shift 2 ;;
     -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
     -l|--logs-tail) LOGS_TAIL="${2:-0}"; shift 2 ;;
+    --anonymize) ANONYMIZE_NAMES=1; shift ;;
+    --anon-prefix) ANON_PREFIX="${2:-}"; shift 2 ;;
+    --anon-map-dir) ANON_MAP_DIR="${2:-}"; shift 2 ;;
     -c|--config) shift 2 ;; # already handled above
     -*)
       log_err "Unknown option: $1"
@@ -233,10 +362,25 @@ PODS_CSV="${REPORT_DIR}/pods.csv"
 printf 'pod,component,ready,total,status,restarts,verdict,reason\n' >"$PODS_CSV"
 
 report() {
-  printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
+  printf '%s\n' "$(redact "$*")" | tee -a "$SUMMARY_FILE"
 }
 md() {
+  printf '%s\n' "$(redact "$*")" >>"$MD_FILE"
+}
+# _raw variants deliberately skip redact() - for static, non-customer
+# reference content (e.g. KNOWN_DXI_COMPONENTS) that must never be
+# mangled just because a customer's real component name happens to
+# collide with a substring of it (e.g. a real "oi-shared" component
+# getting the SAME anon id assigned, then the static reference list's
+# own "oi-shared" token also silently rewritten to that id).
+report_raw() {
+  printf '%s\n' "$*" | tee -a "$SUMMARY_FILE"
+}
+md_raw() {
   printf '%s\n' "$*" >>"$MD_FILE"
+}
+write_csv_row() {
+  printf '%s\n' "$(redact "$*")" >>"$PODS_CSV"
 }
 strip_ansi() {
   sed -E 's/\x1b\[[0-9;]*m//g'
@@ -360,6 +504,7 @@ register_component() {
   if [[ -z "${COMP_OK[$comp]:-}${COMP_WARN[$comp]:-}${COMP_CRIT[$comp]:-}" ]]; then
     COMPONENTS+=("$comp")
     COMP_OK[$comp]=0; COMP_WARN[$comp]=0; COMP_CRIT[$comp]=0
+    anon_get_or_create "$comp" "component"
   fi
 }
 
@@ -383,7 +528,7 @@ collect_pods() {
       CRIT) COMP_CRIT[$comp]=$(( COMP_CRIT[$comp] + 1 )); UNHEALTHY_PODS+=("${name}|${comp}|${ready}|${total}|${status}|${restarts}|${verdict}|${reason}") ;;
     esac
 
-    printf '%s,%s,%s,%s,%s,%s,%s,%s\n' "$name" "$comp" "$ready" "$total" "$status" "$restarts" "$verdict" "$reason" >>"$PODS_CSV"
+    write_csv_row "${name},${comp},${ready},${total},${status},${restarts},${verdict},${reason}"
   done < <(kube get pods -n "$NAMESPACE" --no-headers 2>/dev/null | awk '{print $1, $2, $3, $4, $5}')
 
   if [[ "$TOTAL_PODS" -eq 0 ]]; then
@@ -401,6 +546,11 @@ collect_workloads() {
   for kind in deployment statefulset daemonset; do
     while IFS=' ' read -r name col2 col3 col4 _rest; do
       [[ -z "$name" ]] && continue
+      # Reuses the same anon id if this workload's name was already
+      # registered as a pod component (the common case - a workload name
+      # and the component name derived from its pods' names are usually
+      # identical) rather than minting a duplicate.
+      anon_get_or_create "$name" "workload"
       case "$kind" in
         deployment)
           readyc="${col2%/*}"; desiredc="${col2#*/}"
@@ -439,6 +589,7 @@ collect_pvcs() {
   local rows=""
   while IFS=' ' read -r name status _rest; do
     [[ -z "$name" ]] && continue
+    anon_get_or_create "$name" "pvc"
     local verdict
     case "$status" in
       Bound) verdict="OK" ;;
@@ -470,17 +621,23 @@ collect_events() {
 
 fetch_crit_pod_logs() {
   [[ "$LOGS_TAIL" -le 0 ]] && return
-  local entry name comp
+  local entry name comp log_name content
   for entry in "${UNHEALTHY_PODS[@]}"; do
     IFS='|' read -r name comp _ready _total _status _restarts verdict _reason <<<"$entry"
     [[ "$verdict" != "CRIT" ]] && continue
     log_info "Fetching last ${LOGS_TAIL} log line(s) for CRIT pod ${name} (read-only)..."
-    {
+    # Redacted at write time (filename AND content) - the log body itself
+    # is arbitrary application output and may reference other real
+    # component/PVC names already known to REDACT_MAP, same best-effort
+    # coverage as dxo2_infra_eval.sh's raw per-host logs.
+    log_name="$(redact "$name")"
+    content="$(
       printf '=== %s (previous container instance, if any) ===\n' "$name"
       kube logs -n "$NAMESPACE" "$name" --all-containers --tail="$LOGS_TAIL" --previous 2>/dev/null || printf '(no previous instance / not available)\n'
       printf '\n=== %s (current container instance) ===\n' "$name"
       kube logs -n "$NAMESPACE" "$name" --all-containers --tail="$LOGS_TAIL" 2>/dev/null || printf '(logs not available)\n'
-    } >"${REPORT_DIR}/${name}.log"
+    )"
+    printf '%s\n' "$(redact "$content")" >"${REPORT_DIR}/${log_name}.log"
   done
 }
 
@@ -493,6 +650,7 @@ main() {
   report " Entry point supplied : ${ENTRY_HOST}"
   report " Namespace            : ${NAMESPACE}"
   report " Report directory     : ${REPORT_DIR}"
+  report " Anonymization        : $([[ $ANONYMIZE_NAMES -eq 1 ]] && echo "enabled - real identities in ${ANON_MAP_DIR}, NOT in this report" || echo "disabled (--anonymize to enable)")"
   report "======================================================================"
 
   md "# DX O2 Services Health Check"
@@ -501,6 +659,7 @@ main() {
   md "- **Entry point supplied:** ${ENTRY_HOST}"
   md "- **Namespace:** \`${NAMESPACE}\`"
   md "- **Report directory:** \`${REPORT_DIR}\`"
+  md "- **Anonymization:** $([[ $ANONYMIZE_NAMES -eq 1 ]] && echo "enabled - component/workload/PVC names replaced with \\\`${ANON_PREFIX}N\\\` labels" || echo "disabled")"
 
   check_prerequisites
   verify_cluster_reachable
@@ -509,6 +668,7 @@ main() {
   collect_workloads
   collect_pvcs
   collect_events
+  write_anon_map_file
   fetch_crit_pod_logs
 
   report ""
@@ -533,14 +693,14 @@ main() {
     md "| ${comp} | ${ok} | ${warn} | ${crit} |"
   done <<<"$sorted_components"
 
-  report ""
-  report "  Reference - known DX O2 on-prem chart/component names (for context"
-  report "  only, this list is NOT used to pass/fail anything above):"
-  report "    $(join_sp $KNOWN_DXI_COMPONENTS)"
+  report_raw ""
+  report_raw "  Reference - known DX O2 on-prem chart/component names (for context"
+  report_raw "  only, this list is NOT used to pass/fail anything above):"
+  report_raw "    $(join_sp $KNOWN_DXI_COMPONENTS)"
 
-  md ""
-  md "_Reference - known DX O2 on-prem chart/component names (context only,_"
-  md "_not used to pass/fail anything above): ${KNOWN_DXI_COMPONENTS}._"
+  md_raw ""
+  md_raw "_Reference - known DX O2 on-prem chart/component names (context only,_"
+  md_raw "_not used to pass/fail anything above): ${KNOWN_DXI_COMPONENTS}._"
 
   report ""
   report "--- Unhealthy pods ---------------------------------------------------"

@@ -205,6 +205,21 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
    pod healthy, `3` = at least one WARN/CRIT pod found, `2` = couldn't
    reach the cluster/namespace, `1` = usage/prerequisite error.
 
+### Customer doesn't want real component/service names in the report? Use --anonymize
+
+```sh
+./dxo2_services_check.sh <entry-host> -n dxi --anonymize
+```
+
+Every real component, workload, and PVC name becomes `component1`,
+`component2`, ... consistently across the console, `run.log`,
+`summary.txt`/`summary.md`, `pods.csv`, and any per-pod log fetched via
+`--logs-tail`. Look in
+`dxo2_services_check_anon_maps/anon_map_<timestamp>.txt` (NOT inside
+`dxo2_services_check_reports/`) to translate a label back to the real
+name. Keep that file to yourself - it's already `.gitignore`'d and
+`chmod 600`'d for that reason.
+
 ### Troubleshooting
 
 - Namespace not found -> the error message lists the namespaces that

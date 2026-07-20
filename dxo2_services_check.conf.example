@@ -29,3 +29,15 @@ EVENTS_LIMIT=20
 # downgraded from OK to WARN - it's stable right now, but has a history
 # worth a look.
 RESTART_WARN_COUNT=5
+
+# Anonymization: replace every real component/workload/PVC name with a
+# plain "${ANON_PREFIX}N" label in the console output, run.log,
+# summary.txt/summary.md, pods.csv, and any per-pod log fetched via
+# --logs-tail - for runs whose output goes to a customer/support ticket
+# that shouldn't show real service/product naming. Off by default. A
+# lookup table re-identifying every label is written to ANON_MAP_DIR
+# (deliberately OUTSIDE dxo2_services_check_reports/) so the report
+# itself never carries the means to undo the anonymization.
+ANONYMIZE_NAMES=0
+ANON_PREFIX="component"
+#ANON_MAP_DIR="/path/to/somewhere/private"   # default: a sibling dir next to dxo2_services_check_reports/

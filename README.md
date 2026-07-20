@@ -335,10 +335,35 @@ confirmed against a real cluster.
 cp dxo2_services_check.conf.example dxo2_services_check.conf   # optional, adjust as needed
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> [options]
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 50
+./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --anonymize
 ./dxo2_services_check.sh --help
 ```
 
 See `QUICKSTART.md` for a walk-through.
+
+### Anonymization (`--anonymize`)
+
+Same feature and design as `dxo2_infra_eval.sh`'s (see above), applied to
+this script's own identifiers: every real component name (derived from
+pod/Deployment/StatefulSet/DaemonSet naming), and every real
+PersistentVolumeClaim name, becomes a plain `component1`, `component2`,
+... label - consistently, everywhere: console output, `run.log`,
+`summary.txt`/`summary.md`, `pods.csv`, and any per-pod log fetched via
+`--logs-tail` (filename and content). A workload whose name matches an
+already-registered component (the common case) reuses the same label
+rather than getting a second one.
+
+The generic `KNOWN_DXI_COMPONENTS` reference list (well-known public DX
+O2 chart names, not customer data) is deliberately **never** redacted,
+even if a customer's real component name happens to collide with one of
+those names (e.g. a real `oi-shared` component) - it's static product
+taxonomy, not something discovered from this cluster.
+
+The real-identity lookup table is written to
+`dxo2_services_check_anon_maps/anon_map_<timestamp>.txt` (a sibling of,
+not nested inside, `dxo2_services_check_reports/`), `chmod 600`'d, and
+git-ignored - same safety properties as `dxo2_infra_eval.sh`'s node map.
+Override with `--anon-map-dir <path>` / `--anon-prefix <text>`.
 
 ## Files
 
@@ -351,5 +376,6 @@ See `QUICKSTART.md` for a walk-through.
 | `dxo2_services_check.sh` | DX O2 service health check script |
 | `dxo2_services_check.conf.example` | Config template - copy to `dxo2_services_check.conf` (git-ignored) to override defaults |
 | `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod>.log` (only if `--logs-tail` used) |
+| `dxo2_services_check_anon_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `QUICKSTART.md` | Minimal steps to run both tools |
 | `CHANGELOG.md` | Dated history of changes |

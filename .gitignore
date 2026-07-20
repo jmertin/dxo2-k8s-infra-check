@@ -9,3 +9,4 @@ dxo2_services_check_reports/
 # Anonymization lookup tables (--anonymize) - re-identify real hostnames/
 # IPs, must never be committed or shared alongside a report
 dxo2_infra_eval_node_maps/
+dxo2_services_check_anon_maps/
