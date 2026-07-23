@@ -638,3 +638,8 @@ name); two pods sharing the same Deployment reusing the cached YAML
 instead of re-fetching; a component with no matching workload producing
 the "not found" message; and `--anonymize` correctly redacting the real
 component name inside `workload.yaml`'s content.
+
+**Confirmed working**: the user validated this change (per-unhealthy-pod
+`describe.txt`/`workload.yaml`/`logs.txt` collection, including
+`--anonymize` behavior) against their own test system before this was
+merged from `dev` into `master`.
