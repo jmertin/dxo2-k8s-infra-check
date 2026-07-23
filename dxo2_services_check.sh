@@ -12,16 +12,29 @@
 # Usage:        ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> [options]
 #               ./dxo2_services_check.sh --help
 #
-# Safety:       READ-ONLY by design, safe against a live production cluster:
-#                 - Only `kubectl get`/`kubectl describe`/`kubectl logs` are
-#                   ever issued - no create/delete/patch/exec/cordon/drain,
+# Safety:       Almost entirely READ-ONLY, safe against a live production
+#               cluster:
+#                 - `kubectl get`/`kubectl describe`/`kubectl logs` are the
+#                   only verbs used for everything except process-list
+#                   collection below - no create/delete/patch/cordon/drain,
 #                   nothing that changes cluster state.
-#                 - `kubectl describe pod`/`kubectl logs`, and a
-#                   `kubectl get <deployment|statefulset|daemonset> -o yaml`
-#                   for the owning workload, are only ever run for pods
-#                   already flagged unhealthy (WARN or CRIT) - still
-#                   read-only, controlled by --logs-tail (default 1000
-#                   lines; 0 disables this collection entirely).
+#                 - `kubectl describe pod`, a `kubectl get
+#                   <deployment|statefulset|daemonset> -o yaml` for the
+#                   owning workload, and `kubectl logs` are only ever run
+#                   for pods already flagged unhealthy (WARN or CRIT) -
+#                   controlled by --logs-tail (default 1000 lines; 0
+#                   disables this collection entirely).
+#                 - The ONE non-pure-read exception: `kubectl exec` runs
+#                   `ps auxww` (falling back to a POSIX /proc walk if `ps`
+#                   isn't installed) inside each unhealthy pod's
+#                   container(s), to list running processes and their
+#                   memory usage - `ps`/`cat`-equivalent reads are
+#                   non-mutating in effect, but `exec` needs its own
+#                   RBAC ("pods/exec"), checked once upfront
+#                   (check_exec_permission()); a missing grant just skips
+#                   this one collection step. Disable entirely with
+#                   --no-exec-processes (no exec attempted, no pods/exec
+#                   permission needed at all).
 #                 - --anonymize replaces every real component/workload/PVC
 #                   name with a "componentN" label throughout the report
 #                   (console, run.log, summary.txt/md, pods.csv, per-pod
@@ -78,6 +91,16 @@ CONFIG_FILE="${SCRIPT_DIR}/dxo2_services_check.conf"
 LOGS_TAIL=1000
 EVENTS_LIMIT=20
 RESTART_WARN_COUNT=5
+
+# For every unhealthy pod (when LOGS_TAIL > 0), also exec into each of its
+# containers to list running processes (ps auxww, falling back to a POSIX
+# /proc walk if ps isn't installed - see build_process_probe_script()).
+# This is the ONE thing this script does that isn't a pure read - kubectl
+# exec typically needs its own, separately-grantable RBAC (pods/exec),
+# checked once upfront (see check_exec_permission()). Set to 0 (or pass
+# --no-exec-processes) to keep this script's process to just get/describe/
+# logs and skip process listing entirely.
+COLLECT_PROCESS_LIST=1
 
 # Anonymization: replaces real component/workload/PVC names with a plain
 # "${ANON_PREFIX}N" label everywhere in the report/log output - for runs
@@ -252,10 +275,21 @@ Options:
                             'kubectl describe pod', the owning Deployment/
                             StatefulSet/DaemonSet's full YAML (its CONFIGURED
                             resource requests/limits, not just what the pod was
-                            scheduled with), and the last N log lines (all
-                            read-only) into <output-dir>/<timestamp>/<pod>/ -
-                            describe.txt, workload.yaml, and logs.txt.
-                            Default: ${LOGS_TAIL}. 0 disables this collection entirely.
+                            scheduled with), a running-process list (see
+                            --no-exec-processes below), and the last N log
+                            lines, into <output-dir>/<timestamp>/<pod>/ -
+                            describe.txt, workload.yaml, processes.txt, and
+                            logs.txt. Default: ${LOGS_TAIL}. 0 disables this
+                            collection entirely.
+
+  The process list needs 'kubectl exec' - the ONE thing this script does
+  that isn't a pure read - to run 'ps auxww' inside each unhealthy pod's
+  container(s), falling back to a POSIX /proc walk if 'ps' isn't
+  installed there (common in minimal/distroless images). Requires its
+  own RBAC ("pods/exec"), checked once upfront; a missing grant only
+  skips process-list collection; describe/workload/logs still happen:
+      --no-exec-processes    Skip process-list collection entirely (no
+                            exec attempted, no pods/exec permission needed)
 
   --anonymize replaces every real component/workload/PVC name with a
   plain "${ANON_PREFIX}N" label everywhere in the report/log output - for
@@ -270,9 +304,11 @@ Options:
 
   -h, --help                Show this help and exit
 
-Safety: READ-ONLY. Only 'kubectl get', 'kubectl describe', and 'kubectl logs'
-are ever issued (the latter two only for unhealthy pods, per --logs-tail).
-Nothing is created, deleted, patched, or exec'd into.
+Safety: Almost entirely READ-ONLY. 'kubectl get', 'kubectl describe', and
+'kubectl logs' are the only verbs used for everything except process-list
+collection ('kubectl exec', running only 'ps'/read-only /proc commands - see
+--no-exec-processes above); both are only ever used for unhealthy pods, per
+--logs-tail. Nothing is ever created, deleted, or patched.
 EOF
 }
 
@@ -285,6 +321,16 @@ check_prerequisites() {
     log_err "  -> Ask the administrator of this host to install it (see https://kubernetes.io/docs/tasks/tools/)."
     exit 1
   fi
+}
+
+# check_exec_permission - "pods/exec" needs its own RBAC grant, separate
+# from the pure "get"/"describe"/"logs" this script otherwise relies on
+# exclusively. Checked once via the standard, read-only "kubectl auth
+# can-i" self-check (same pattern dxo2_infra_eval.sh uses for its own
+# debug-pod exec) so a missing permission is diagnosed once, clearly,
+# instead of once per unhealthy pod.
+check_exec_permission() {
+  kube auth can-i create pods/exec -n "$NAMESPACE" >/dev/null 2>&1
 }
 
 # ---------------------------------------------------------------------------
@@ -321,6 +367,7 @@ while [[ $# -gt 0 ]]; do
     -k|--kubeconfig) KUBECONFIG_ARG="${2:-}"; shift 2 ;;
     -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
     -l|--logs-tail) LOGS_TAIL="${2:-1000}"; shift 2 ;;
+    --no-exec-processes) COLLECT_PROCESS_LIST=0; shift ;;
     --anonymize) ANONYMIZE_NAMES=1; shift ;;
     --anon-prefix) ANON_PREFIX="${2:-}"; shift 2 ;;
     --anon-map-dir) ANON_MAP_DIR="${2:-}"; shift 2 ;;
@@ -653,14 +700,119 @@ fetch_workload_yaml_for_component() {
   printf '%s' "$yaml"
 }
 
+# build_process_probe_script - a plain POSIX-sh script (delivered over
+# "kubectl exec -i ... -- sh -s", same stdin-pipe approach
+# dxo2_infra_eval.sh uses for its debug-pod/SSH probes) that lists running
+# processes inside whatever container it's exec'd into. Tries "ps" first,
+# most-detailed invocation to least (auxww -> -ef -> bare ps, since not
+# every image's ps binary - if one exists at all - supports the same
+# flags: busybox ps, for example, accepts few or none). Only if NO ps
+# invocation works at all does it fall back to walking /proc directly -
+# real per-process %CPU needs either ps's own accounting or two
+# time-spaced samples, neither of which this fallback attempts, so it
+# reports memory (VmRSS) and process metadata only, honestly labelled as
+# such rather than a fragile/misleading CPU estimate.
+build_process_probe_script() {
+  cat <<'PROBE_SCRIPT'
+if command -v ps >/dev/null 2>&1; then
+  if PSOUT="$(ps auxww 2>/dev/null)" && [ -n "$PSOUT" ]; then
+    echo "### ps auxww ###"
+    printf '%s\n' "$PSOUT"
+  elif PSOUT="$(ps -ef 2>/dev/null)" && [ -n "$PSOUT" ]; then
+    echo "### ps -ef ###"
+    printf '%s\n' "$PSOUT"
+  elif PSOUT="$(ps 2>/dev/null)" && [ -n "$PSOUT" ]; then
+    echo "### ps (this image's ps doesn't support auxww or -ef) ###"
+    printf '%s\n' "$PSOUT"
+  else
+    echo "### 'ps' is installed but every invocation failed or returned nothing - falling back to /proc ###"
+    FALLBACK=1
+  fi
+else
+  echo "### 'ps' not installed in this container - falling back to /proc ###"
+  FALLBACK=1
+fi
+
+if [ "$FALLBACK" = "1" ]; then
+  if [ -d /proc ]; then
+    echo "### /proc process list (no ps available - %CPU/%MEM not shown; that needs ps's own accounting or two time-spaced samples, neither attempted here) ###"
+    printf '%-8s %-8s %-6s %-10s %-8s %s\n' "PID" "PPID" "STATE" "VMRSS_KB" "THREADS" "CMD"
+    for p in /proc/[0-9]*; do
+      [ -r "$p/status" ] || continue
+      pid=$(basename "$p")
+      name=$(grep '^Name:' "$p/status" 2>/dev/null | awk '{print $2}')
+      ppid=$(grep '^PPid:' "$p/status" 2>/dev/null | awk '{print $2}')
+      state=$(grep '^State:' "$p/status" 2>/dev/null | awk '{print $2}')
+      vmrss=$(grep '^VmRSS:' "$p/status" 2>/dev/null | awk '{print $2}')
+      threads=$(grep '^Threads:' "$p/status" 2>/dev/null | awk '{print $2}')
+      cmd=""
+      [ -r "$p/cmdline" ] && cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+      [ -z "$cmd" ] && cmd="[${name:-?}]"
+      printf '%-8s %-8s %-6s %-10s %-8s %s\n' "$pid" "${ppid:-NA}" "${state:-NA}" "${vmrss:-NA}" "${threads:-NA}" "$cmd"
+    done
+  else
+    echo "MISSING: /proc is not mounted/visible in this container - cannot list processes without 'ps' either"
+  fi
+fi
+PROBE_SCRIPT
+}
+
+# fetch_pod_process_list <pod> - execs build_process_probe_script() into
+# every container of <pod> in turn (a pod's containers each have their
+# own process namespace unless shareProcessNamespace is set, so each one
+# is probed separately - same "--all-containers" spirit as the log
+# fetch above). A per-container exec failure (very common for a CRIT pod
+# whose container isn't currently Running between CrashLoopBackOff
+# restarts) is reported inline rather than treated as fatal.
+fetch_pod_process_list() {
+  local pod="$1" containers container script output result=""
+  containers="$(kube get pod "$pod" -n "$NAMESPACE" -o jsonpath='{.spec.containers[*].name}' 2>/dev/null)"
+  if [[ -z "$containers" ]]; then
+    printf '(could not determine container names for pod "%s" - it may no longer exist)\n' "$pod"
+    return
+  fi
+  script="$(build_process_probe_script)"
+  # jsonpath returns container names space-separated, but this script's
+  # global IFS=$'\n\t' (set at the top, deliberately excluding space) means
+  # a plain "for c in $containers" would never split them - explicit
+  # space-scoped read into an array instead.
+  local -a container_arr
+  IFS=' ' read -ra container_arr <<<"$containers"
+  for container in "${container_arr[@]}"; do
+    if output="$(printf '%s' "$script" | kube exec -i "$pod" -n "$NAMESPACE" -c "$container" -- sh -s 2>&1)"; then
+      :
+    else
+      output="$(printf '%s\n(kubectl exec failed for container "%s" - it may not currently be Running, e.g. between CrashLoopBackOff restarts, or it has no shell to exec into)\n' "$output" "$container")"
+    fi
+    # Trailing newlines appended OUTSIDE the command substitution on
+    # purpose - $(...) always strips trailing newlines from its own
+    # output, so putting them inside the printf format here would be
+    # silently discarded, running every container's output together
+    # with no separation.
+    result+="$(printf '=== container: %s ===\n%s' "$container" "$output")"$'\n\n'
+  done
+  printf '%s' "$result"
+}
+
 fetch_unhealthy_pod_diagnostics() {
   [[ "$LOGS_TAIL" -le 0 ]] && return
-  local entry name comp pod_dir describe_content workload_content logs_content
+  [[ "${#UNHEALTHY_PODS[@]}" -eq 0 ]] && return
+
+  local collect_processes=0
+  if [[ "$COLLECT_PROCESS_LIST" -eq 1 ]]; then
+    if check_exec_permission; then
+      collect_processes=1
+    else
+      log_warn "Missing RBAC: cannot exec into pods (create pods/exec) in namespace '${NAMESPACE}' - skipping process-list collection for every unhealthy pod (describe/workload/logs collection is unaffected). Pass --no-exec-processes to skip this check and go straight to describe/workload/logs next time."
+    fi
+  fi
+
+  local entry name comp pod_dir describe_content workload_content logs_content process_content
   for entry in "${UNHEALTHY_PODS[@]}"; do
     IFS='|' read -r name comp _ready _total _status _restarts verdict _reason <<<"$entry"
-    log_info "Collecting 'describe', workload YAML, and the last ${LOGS_TAIL} log line(s) for unhealthy pod ${name} (verdict=${verdict}, read-only)..."
+    log_info "Collecting 'describe', workload YAML, process list, and the last ${LOGS_TAIL} log line(s) for unhealthy pod ${name} (verdict=${verdict})..."
     # Directory name (and all file content within it) redacted the same
-    # way as every other output - describe/workload/log output is
+    # way as every other output - describe/workload/process/log output is
     # arbitrary Kubernetes/application text and may reference other real
     # component/PVC names already known to REDACT_MAP, same best-effort
     # coverage as dxo2_infra_eval.sh's raw per-host logs.
@@ -672,6 +824,13 @@ fetch_unhealthy_pod_diagnostics() {
 
     workload_content="$(fetch_workload_yaml_for_component "$comp")"
     printf '%s\n' "$(redact "$workload_content")" >"${pod_dir}/workload.yaml"
+
+    if [[ "$collect_processes" -eq 1 ]]; then
+      process_content="$(fetch_pod_process_list "$name")"
+    else
+      process_content="(process-list collection skipped - see run.log for why: missing RBAC, --no-exec-processes, or --logs-tail 0)"
+    fi
+    printf '%s\n' "$(redact "$process_content")" >"${pod_dir}/processes.txt"
 
     logs_content="$(
       printf '=== %s (previous container instance, if any) ===\n' "$name"
@@ -763,8 +922,8 @@ main() {
       md "| ${name} | ${comp} | ${ready}/${total} | ${status} | ${restarts} | ${verdict} | ${reason} |"
     done
     if [[ "$LOGS_TAIL" -gt 0 ]]; then
-      report "  ('describe', workload YAML, and last ${LOGS_TAIL} log line(s) for each pod above saved under ${REPORT_DIR}/<pod>/{describe.txt,workload.yaml,logs.txt})"
-      md "_\`describe\`, workload YAML, and last ${LOGS_TAIL} log line(s) for each pod above saved under \`${REPORT_DIR}/<pod>/\` (\`describe.txt\`, \`workload.yaml\`, \`logs.txt\`)._"
+      report "  ('describe', workload YAML, process list, and last ${LOGS_TAIL} log line(s) for each pod above saved under ${REPORT_DIR}/<pod>/{describe.txt,workload.yaml,processes.txt,logs.txt})"
+      md "_\`describe\`, workload YAML, process list, and last ${LOGS_TAIL} log line(s) for each pod above saved under \`${REPORT_DIR}/<pod>/\` (\`describe.txt\`, \`workload.yaml\`, \`processes.txt\`, \`logs.txt\`)._"
     fi
   fi
 

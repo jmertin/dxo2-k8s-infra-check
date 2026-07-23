@@ -643,3 +643,65 @@ component name inside `workload.yaml`'s content.
 `describe.txt`/`workload.yaml`/`logs.txt` collection, including
 `--anonymize` behavior) against their own test system before this was
 merged from `dev` into `master`.
+
+2026-07-23 - Added `processes.txt` (running processes + memory usage) to
+the per-unhealthy-pod diagnostics in `dxo2_services_check.sh`, requested
+as "ps auxww from within the pod... not all pods will have ps working".
+- This is the first (and only) departure from the project's "never
+  exec" rule for this script - discussed with the user upfront given
+  `kubectl exec` needs its own RBAC (`pods/exec`) that many clusters
+  lock down more tightly than `get`/`describe`/`logs`. User explicitly
+  chose exec-with-fallback over a `kubectl top`-only alternative, since
+  `kubectl top` depends on metrics-server being installed, which "does
+  not always exist".
+- New `build_process_probe_script()`: a POSIX-sh script (same
+  stdin-piped-to-`sh -s` delivery dxo2_infra_eval.sh already uses for
+  its debug-pod/SSH probes) that tries `ps auxww` -> `ps -ef` -> bare
+  `ps` (decreasing flag support - not every image's `ps`, if one exists
+  at all, supports the same options; busybox's is minimal), and only if
+  none of those work, falls back to walking `/proc/[pid]/status` for
+  PID/PPID/state/VmRSS/thread-count/cmdline. Deliberately does NOT
+  attempt a hand-rolled %CPU estimate in the `/proc` fallback (real
+  %CPU needs `ps`'s own accounting or two time-spaced samples) -
+  honestly labelled as unavailable rather than guessed.
+- New `fetch_pod_process_list()`: execs the probe into every container
+  of an unhealthy pod (each container has its own process namespace
+  unless `shareProcessNamespace` is set), reporting a per-container exec
+  failure inline (very common for a CRIT/CrashLoopBackOff pod between
+  restarts - there's nothing Running to exec into) rather than aborting.
+- New `check_exec_permission()` (`kubectl auth can-i create pods/exec`),
+  checked once upfront, same pattern as `dxo2_infra_eval.sh`'s
+  `check_debug_pod_permissions()` - a missing grant logs one warning and
+  skips process-list collection for every unhealthy pod; describe/
+  workload/logs collection is entirely unaffected.
+- New `COLLECT_PROCESS_LIST` config var (default `1`) / `--no-exec-
+  processes` flag to skip this step with no RBAC check attempted at all.
+- Updated the script's header comment (now "almost entirely READ-ONLY",
+  explicit about the one exec exception), `--help`, the report's "saved
+  under" note, `README.md`, `QUICKSTART.md`,
+  `dxo2_services_check.conf.example`, and `CLAUDE.md`.
+
+Found and fixed two real bugs while wiring this up (see CLAUDE.md for
+both, as reusable gotchas for this codebase):
+- `kubectl get pod -o jsonpath='{.spec.containers[*].name}'` returns a
+  space-separated list, but this script's global `IFS=$'\n\t'` (no
+  space) meant `for c in $containers` never actually split it into
+  separate containers - fixed with `IFS=' ' read -ra arr <<<"$containers"`.
+- The per-container `processes.txt` sections were running together with
+  no separator: `result+="$(printf '...\n\n')"` looked right but
+  `$(...)` always strips trailing newlines from its own output, silently
+  eating the separator - fixed by moving the blank-line separator
+  outside the command substitution.
+
+Verified: the POSIX probe script directly under `dash`, once with a real
+`ps` on `PATH` (confirmed `ps auxww` output) and once with `ps` masked
+out of `PATH` entirely (confirmed the `/proc` fallback produces sane
+PID/PPID/state/VmRSS/thread/cmdline rows). Then the full bash-side
+integration via a mocked `kubectl` covering: a two-container pod (one
+container execs successfully, the other simulates "not Running" and
+fails cleanly, both correctly separated in `processes.txt` after the
+bug fix above); RBAC denied (one warning, `processes.txt` says skipped,
+`describe.txt` still collected); `--no-exec-processes` (skipped, no
+`auth can-i` call made at all); and `--anonymize` correctly redacting
+the real component name embedded in a fake process's command line
+inside `processes.txt`.

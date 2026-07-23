@@ -300,14 +300,23 @@ treat the first run as a validation pass; if the component grouping looks
 off or a check seems wrong for your deployment, that's expected until
 confirmed against a real cluster.
 
-### Safety model - this is READ-ONLY
+### Safety model - almost entirely READ-ONLY
 
-- Only `kubectl get`/`kubectl describe`/`kubectl logs` are ever issued -
-  no create/patch/delete/exec, nothing that changes cluster state.
-- `kubectl describe`/`kubectl logs` are only ever run against pods
-  already classified unhealthy (WARN or CRIT) - still entirely
-  read-only, controlled by `--logs-tail <N>` (default 1000 lines; `0`
-  disables this collection entirely).
+- `kubectl get`/`kubectl describe`/`kubectl logs` are the only verbs used
+  for everything except process-list collection below - no
+  create/patch/delete/cordon/drain, nothing that changes cluster state.
+- `kubectl describe`, a `kubectl get <workload> -o yaml`, and
+  `kubectl logs` are only ever run against pods already classified
+  unhealthy (WARN or CRIT) - controlled by `--logs-tail <N>` (default
+  1000 lines; `0` disables this collection entirely).
+- **The one exception**: process-list collection uses `kubectl exec` to
+  run `ps auxww` (falling back to a POSIX `/proc` walk if `ps` isn't
+  installed) inside each unhealthy pod's container(s). The command
+  itself is non-mutating, but `exec` needs its own RBAC grant
+  (`pods/exec`) separate from `get`/`describe`/`logs`, checked once
+  upfront - a missing grant just skips this one step, everything else
+  still runs. Disable it entirely, with no RBAC needed at all, via
+  `--no-exec-processes`.
 
 ### How it works
 
@@ -319,11 +328,12 @@ confirmed against a real cluster.
    desired replicas) and PersistentVolumeClaim status (Bound/Pending/...).
 4. Collects recent namespace Warning events.
 5. Unless `--logs-tail 0` was given, collects a `kubectl describe pod`,
-   the owning Deployment/StatefulSet/DaemonSet's full YAML, and the last
-   N log lines (current and, if available, previous-instance) for every
+   the owning Deployment/StatefulSet/DaemonSet's full YAML, a
+   running-process list (unless `--no-exec-processes`), and the last N
+   log lines (current and, if available, previous-instance) for every
    unhealthy (WARN or CRIT) pod, each written to its own `<pod-name>/`
    directory under the report directory (`describe.txt`, `workload.yaml`,
-   `logs.txt`) - see "Per-pod diagnostics" below.
+   `processes.txt`, `logs.txt`) - see "Per-pod diagnostics" below.
 6. Writes the same dual `summary.txt`/`summary.md` report format as
    `dxo2_infra_eval.sh`, plus a `pods.csv` for trending, and exits 3 if
    any unhealthy pod was found (0 if all healthy, 2 if the cluster or
@@ -344,14 +354,31 @@ created directly under the report directory containing:
   replica happened to get scheduled with. Fetched once per component and
   reused across every unhealthy pod sharing it (e.g. three CrashLooping
   replicas of the same Deployment don't trigger three fetches).
+- `processes.txt` — running processes and their memory usage inside each
+  of the pod's containers, one `=== container: <name> === ` section per
+  container. Tries `ps auxww` first (most detail: %CPU, %MEM, RSS, VSZ,
+  STAT, TIME, COMMAND), falling back to `ps -ef` then bare `ps` for
+  images whose `ps` binary supports fewer flags (e.g. busybox), and
+  finally to a plain `/proc` walk (PID, PPID, state, `VmRSS`, thread
+  count, `cmdline`) for images with no `ps` at all - common in
+  minimal/distroless containers. The `/proc` fallback deliberately does
+  **not** report %CPU: that needs either `ps`'s own accounting or two
+  time-spaced samples, and a hand-rolled estimate from a single sample
+  would be more misleading than just saying so. A container that isn't
+  currently `Running` (very common for a CRIT/CrashLoopBackOff pod
+  between restarts) fails the `exec` cleanly and says so inline, rather
+  than blocking the rest of the collection.
 - `logs.txt` — the last `--logs-tail` lines (default 1000) of that pod's
   logs, both the current container instance and, if one exists, the
   previous instance (covers a pod that just restarted).
 
 On by default (`LOGS_TAIL=1000`) since this is exactly the detail needed
 to diagnose *why* a pod is unhealthy without a second manual `kubectl`
-round-trip. Pass `--logs-tail 0` to disable it entirely (e.g. for a very
-large number of unhealthy pods where you just want the summary first).
+round-trip. Pass `--logs-tail 0` to disable the whole bundle (e.g. for a
+very large number of unhealthy pods where you just want the summary
+first), or just `--no-exec-processes` to keep `describe.txt`/
+`workload.yaml`/`logs.txt` but skip the one step that needs `pods/exec`
+RBAC.
 Both the directory name and file contents are anonymized under
 `--anonymize`, same as everything else in the report.
 
@@ -359,6 +386,11 @@ Both the directory name and file contents are anonymized under
 
 - `kubectl`, configured against the target cluster, on the machine
   running this script. Nothing else - no `ssh`, no `jq`.
+- Recommended: `create`/`pods/exec` RBAC in the target namespace, for
+  process-list collection (see "Per-pod diagnostics" below). Not
+  required - a missing grant is detected once upfront and just skips
+  that one collection step; everything else (`get`/`describe`/`logs`)
+  is unaffected. `--no-exec-processes` skips it without even checking.
 
 ### Usage
 
@@ -366,7 +398,8 @@ Both the directory name and file contents are anonymized under
 cp dxo2_services_check.conf.example dxo2_services_check.conf   # optional, adjust as needed
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> [options]
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 200  # override the default 1000 lines
-./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --logs-tail 0           # skip per-pod describe/logs collection
+./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --logs-tail 0           # skip per-pod describe/workload/processes/logs collection
+./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --no-exec-processes     # keep describe/workload/logs, skip only the exec-based process list
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --anonymize
 ./dxo2_services_check.sh --help
 ```
@@ -407,7 +440,7 @@ Override with `--anon-map-dir <path>` / `--anon-prefix <text>`.
 | `dxo2_infra_eval_node_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `dxo2_services_check.sh` | DX O2 service health check script |
 | `dxo2_services_check.conf.example` | Config template - copy to `dxo2_services_check.conf` (git-ignored) to override defaults |
-| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod-name>/{describe.txt,workload.yaml,logs.txt}` per unhealthy pod (unless `--logs-tail 0`) |
+| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod-name>/{describe.txt,workload.yaml,processes.txt,logs.txt}` per unhealthy pod (unless `--logs-tail 0`) |
 | `dxo2_services_check_anon_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `QUICKSTART.md` | Minimal steps to run both tools |
 | `CHANGELOG.md` | Dated history of changes |

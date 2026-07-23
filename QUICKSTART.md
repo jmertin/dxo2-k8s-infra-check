@@ -186,14 +186,18 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
 4. If a pod looks unhealthy, you don't need a second run to see why - a
    `kubectl describe`, the owning Deployment/StatefulSet/DaemonSet's full
    YAML (its *configured* resource requests/limits, not just what the
-   pod happened to get scheduled with), and the last 1000 log lines for
-   every WARN/CRIT pod are collected automatically (still read-only,
-   only touches already-unhealthy pods). Override the line count, or
-   turn it off entirely for a quick summary-only pass:
+   pod happened to get scheduled with), a running-process list (`ps
+   auxww`, falling back to reading `/proc` directly if `ps` isn't
+   installed in that image), and the last 1000 log lines for every
+   WARN/CRIT pod are collected automatically (only touches
+   already-unhealthy pods). Override the line count, turn it all off for
+   a quick summary-only pass, or keep everything except the one step
+   that needs `pods/exec` RBAC:
 
    ```sh
    ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 200
    ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 0
+   ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --no-exec-processes
    ```
 
 5. Read the output - same layout as `dxo2_infra_eval.sh`:
@@ -204,9 +208,9 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
    - `dxo2_services_check_reports/<timestamp>/pods.csv` - one row per pod,
      for trending across runs.
    - `dxo2_services_check_reports/<timestamp>/<pod-name>/describe.txt`,
-     `.../<pod-name>/workload.yaml`, and `.../<pod-name>/logs.txt` - one
-     directory per unhealthy (WARN or CRIT) pod, unless `--logs-tail 0`
-     was passed.
+     `.../<pod-name>/workload.yaml`, `.../<pod-name>/processes.txt`, and
+     `.../<pod-name>/logs.txt` - one directory per unhealthy (WARN or
+     CRIT) pod, unless `--logs-tail 0` was passed.
 
 6. Exit code doubles as a quick health signal for scripting: `0` = every
    pod healthy, `3` = at least one WARN/CRIT pod found, `2` = couldn't
@@ -240,3 +244,12 @@ name. Keep that file to yourself - it's already `.gitignore`'d and
   (only against synthetic test fixtures) - if a check looks wrong for
   your cluster, that's expected on a first run; treat it as feedback to
   refine, not as ground truth on its own.
+- A pod's `processes.txt` says "kubectl exec failed" for a container ->
+  most commonly that container isn't currently `Running` (very normal
+  for a CRIT/CrashLoopBackOff pod between restarts - there's nothing to
+  exec into at that instant), it has no shell to run the probe script
+  in, or `pods/exec` RBAC is missing (in which case you'd also see a
+  one-time "Missing RBAC" warning at the start of the run, and every
+  pod's `processes.txt` would say the collection was skipped, not that
+  it failed per-container). Not a bug - `describe.txt`/`workload.yaml`/
+  `logs.txt` are unaffected either way.

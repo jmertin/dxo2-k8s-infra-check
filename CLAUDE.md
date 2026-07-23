@@ -155,15 +155,32 @@ get it) — parsing code must never assume a marker is present.
   (RBAC-checked upfront, tracked for best-effort cleanup on exit/error/
   Ctrl-C via the `CREATED_DEBUG_PODS` array + EXIT trap).
 - `dxo2_services_check.sh` issues `kubectl get`/`kubectl describe`/
-  `kubectl logs` only — never create/patch/delete/exec. `describe`/
-  `logs`, and a `get <deployment|statefulset|daemonset> -o yaml` for the
-  owning workload, only ever run against pods already classified
-  WARN/CRIT (`fetch_unhealthy_pod_diagnostics()`, gated by `--logs-tail`,
-  default 1000 lines, `0` disables it) — output goes to a `<pod-name>/`
-  directory (`describe.txt`, `workload.yaml`, `logs.txt`) under the
-  report directory, anonymized like everything else under `--anonymize`.
-  The workload YAML is cached per component (`WORKLOAD_YAML_CACHE`) so N
-  unhealthy pods sharing one Deployment/StatefulSet only fetch it once.
+  `kubectl logs` only — never create/patch/delete — **except** one
+  deliberate, narrowly-scoped exec: `kubectl exec` runs `ps auxww`
+  (falling back to a POSIX `/proc` walk if `ps` isn't installed) inside
+  each unhealthy pod's container(s), gated on its own RBAC check
+  (`check_exec_permission()`, `pods/exec`, checked once upfront — a
+  missing grant just skips process-list collection, never the rest) and
+  on `COLLECT_PROCESS_LIST`/`--no-exec-processes` for an explicit,
+  no-RBAC-needed-at-all opt-out. `describe`/`logs`/exec, and a
+  `get <deployment|statefulset|daemonset> -o yaml` for the owning
+  workload, only ever run against pods already classified WARN/CRIT
+  (`fetch_unhealthy_pod_diagnostics()`, gated by `--logs-tail`, default
+  1000 lines, `0` disables the whole bundle) — output goes to a
+  `<pod-name>/` directory (`describe.txt`, `workload.yaml`,
+  `processes.txt`, `logs.txt`) under the report directory, anonymized
+  like everything else under `--anonymize`. The workload YAML is cached
+  per component (`WORKLOAD_YAML_CACHE`) so N unhealthy pods sharing one
+  Deployment/StatefulSet only fetch it once. **Container-name splitting
+  gotcha**: `kubectl get pod -o jsonpath='{.spec.containers[*].name}'`
+  returns a space-separated list, but this script's global
+  `IFS=$'\n\t'` (no space) means a plain `for c in $containers` silently
+  fails to split it — use `IFS=' ' read -ra arr <<<"$containers"`
+  instead (see `fetch_pod_process_list()`). Also watch for command
+  substitution stripping trailing newlines when building up multi-part
+  text like `processes.txt`'s per-container sections — append separator
+  newlines *outside* the `$(...)`, not inside the `printf` format fed to
+  it, or they silently vanish.
 
 ## Testing Methodology
 

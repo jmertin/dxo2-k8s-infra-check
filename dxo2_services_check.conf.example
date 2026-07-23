@@ -18,14 +18,28 @@
 # non-interactive contexts (e.g. cron).
 NAMESPACE="dxi"
 
-# For every pod classified WARN or CRIT, collect a "kubectl describe pod"
-# and this many lines of "kubectl logs --tail=N" (both read-only) into
-# <output-dir>/<timestamp>/<pod-name>/{describe.txt,logs.txt}. On by
-# default (1000 lines) - this is exactly the detail needed to diagnose an
-# unhealthy pod without a second manual kubectl round-trip. Set to 0 to
-# disable this collection entirely (e.g. for a quick summary-only pass
-# against a namespace with many unhealthy pods).
+# For every pod classified WARN or CRIT, collect a "kubectl describe pod",
+# the owning Deployment/StatefulSet/DaemonSet's full YAML, a
+# running-process list, and this many lines of "kubectl logs --tail=N"
+# into <output-dir>/<timestamp>/<pod-name>/{describe.txt,workload.yaml,
+# processes.txt,logs.txt}. On by default (1000 lines) - this is exactly
+# the detail needed to diagnose an unhealthy pod without a second manual
+# kubectl round-trip. Set to 0 to disable this whole collection (e.g. for
+# a quick summary-only pass against a namespace with many unhealthy
+# pods) - see COLLECT_PROCESS_LIST below to disable just the
+# process-list step instead.
 LOGS_TAIL=1000
+
+# Process-list collection (part of the bundle above, when LOGS_TAIL > 0)
+# needs "kubectl exec" to run "ps auxww" inside each unhealthy pod's
+# container(s) - falling back to reading /proc directly if "ps" isn't
+# installed there (common in minimal/distroless images). This is the ONE
+# thing this script does that isn't a pure read: "pods/exec" is its own
+# RBAC grant, separate from get/describe/logs, checked once upfront - a
+# missing grant just skips this step, describe/workload/logs are
+# unaffected. Set to 0 (or pass --no-exec-processes) to skip it
+# entirely, with no exec attempted and no pods/exec permission needed.
+COLLECT_PROCESS_LIST=1
 
 # Maximum number of recent namespace Warning events to display.
 EVENTS_LIMIT=20
