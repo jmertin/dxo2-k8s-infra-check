@@ -16,10 +16,12 @@
 #                 - Only `kubectl get`/`kubectl describe`/`kubectl logs` are
 #                   ever issued - no create/delete/patch/exec/cordon/drain,
 #                   nothing that changes cluster state.
-#                 - `kubectl describe`/`kubectl logs` are only ever run
-#                   against pods already flagged unhealthy (WARN or CRIT) -
-#                   still read-only, controlled by --logs-tail (default
-#                   1000 lines; 0 disables this collection entirely).
+#                 - `kubectl describe pod`/`kubectl logs`, and a
+#                   `kubectl get <deployment|statefulset|daemonset> -o yaml`
+#                   for the owning workload, are only ever run for pods
+#                   already flagged unhealthy (WARN or CRIT) - still
+#                   read-only, controlled by --logs-tail (default 1000
+#                   lines; 0 disables this collection entirely).
 #                 - --anonymize replaces every real component/workload/PVC
 #                   name with a "componentN" label throughout the report
 #                   (console, run.log, summary.txt/md, pods.csv, per-pod
@@ -247,10 +249,13 @@ Options:
   -o, --output-dir <path>  Directory to write reports to (default: ${OUTPUT_BASE_DIR})
   -c, --config <path>      Config file to source (default: ${CONFIG_FILE})
   -l, --logs-tail <N>      For every unhealthy (WARN or CRIT) pod found, collect a
-                            'kubectl describe pod' and the last N log lines (both
+                            'kubectl describe pod', the owning Deployment/
+                            StatefulSet/DaemonSet's full YAML (its CONFIGURED
+                            resource requests/limits, not just what the pod was
+                            scheduled with), and the last N log lines (all
                             read-only) into <output-dir>/<timestamp>/<pod>/ -
-                            describe.txt and logs.txt. Default: ${LOGS_TAIL}. 0 disables
-                            this collection entirely.
+                            describe.txt, workload.yaml, and logs.txt.
+                            Default: ${LOGS_TAIL}. 0 disables this collection entirely.
 
   --anonymize replaces every real component/workload/PVC name with a
   plain "${ANON_PREFIX}N" label everywhere in the report/log output - for
@@ -501,6 +506,7 @@ declare -A COMP_WARN=()
 declare -A COMP_CRIT=()
 declare -a COMPONENTS=()
 declare -a UNHEALTHY_PODS=()   # "name|component|ready|total|status|restarts|verdict|reason"
+declare -A WORKLOAD_YAML_CACHE=()   # component -> already-fetched workload YAML (or a not-found note)
 TOTAL_PODS=0
 
 register_component() {
@@ -623,15 +629,39 @@ collect_events() {
   fi
 }
 
+# fetch_workload_yaml_for_component <component> - returns the full
+# 'kubectl get -o yaml' of whichever Deployment/StatefulSet/DaemonSet is
+# named <component> (the same generic name pod_component_name() derives
+# - see collect_workloads()), so an unhealthy pod's directory captures
+# the CONFIGURED resource requests/limits alongside its describe/logs
+# output, not just what the pod happened to be scheduled with. Cached
+# per component so N unhealthy pods sharing one workload (e.g. a
+# CrashLooping Deployment with 3 replicas) only fetch it once.
+fetch_workload_yaml_for_component() {
+  local comp="$1" kind yaml
+  if [[ -n "${WORKLOAD_YAML_CACHE[$comp]:-}" ]]; then
+    printf '%s' "${WORKLOAD_YAML_CACHE[$comp]}"
+    return
+  fi
+  yaml=""
+  for kind in deployment statefulset daemonset; do
+    yaml="$(kube get "$kind" "$comp" -n "$NAMESPACE" -o yaml 2>/dev/null)"
+    [[ -n "$yaml" ]] && break
+  done
+  [[ -z "$yaml" ]] && yaml="$(printf '# No Deployment/StatefulSet/DaemonSet named "%s" found in namespace "%s".\n' "$comp" "$NAMESPACE")"
+  WORKLOAD_YAML_CACHE["$comp"]="$yaml"
+  printf '%s' "$yaml"
+}
+
 fetch_unhealthy_pod_diagnostics() {
   [[ "$LOGS_TAIL" -le 0 ]] && return
-  local entry name comp pod_dir describe_content logs_content
+  local entry name comp pod_dir describe_content workload_content logs_content
   for entry in "${UNHEALTHY_PODS[@]}"; do
     IFS='|' read -r name comp _ready _total _status _restarts verdict _reason <<<"$entry"
-    log_info "Collecting 'describe' and the last ${LOGS_TAIL} log line(s) for unhealthy pod ${name} (verdict=${verdict}, read-only)..."
+    log_info "Collecting 'describe', workload YAML, and the last ${LOGS_TAIL} log line(s) for unhealthy pod ${name} (verdict=${verdict}, read-only)..."
     # Directory name (and all file content within it) redacted the same
-    # way as every other output - describe/log output is arbitrary
-    # Kubernetes/application text and may reference other real
+    # way as every other output - describe/workload/log output is
+    # arbitrary Kubernetes/application text and may reference other real
     # component/PVC names already known to REDACT_MAP, same best-effort
     # coverage as dxo2_infra_eval.sh's raw per-host logs.
     pod_dir="${REPORT_DIR}/$(redact "$name")"
@@ -639,6 +669,9 @@ fetch_unhealthy_pod_diagnostics() {
 
     describe_content="$(kube describe pod "$name" -n "$NAMESPACE" 2>/dev/null || printf '(kubectl describe failed, or the pod no longer exists)\n')"
     printf '%s\n' "$(redact "$describe_content")" >"${pod_dir}/describe.txt"
+
+    workload_content="$(fetch_workload_yaml_for_component "$comp")"
+    printf '%s\n' "$(redact "$workload_content")" >"${pod_dir}/workload.yaml"
 
     logs_content="$(
       printf '=== %s (previous container instance, if any) ===\n' "$name"
@@ -730,8 +763,8 @@ main() {
       md "| ${name} | ${comp} | ${ready}/${total} | ${status} | ${restarts} | ${verdict} | ${reason} |"
     done
     if [[ "$LOGS_TAIL" -gt 0 ]]; then
-      report "  ('describe' + last ${LOGS_TAIL} log line(s) for each pod above saved under ${REPORT_DIR}/<pod>/{describe.txt,logs.txt})"
-      md "_\`describe\` + last ${LOGS_TAIL} log line(s) for each pod above saved under \`${REPORT_DIR}/<pod>/\` (\`describe.txt\`, \`logs.txt\`)._"
+      report "  ('describe', workload YAML, and last ${LOGS_TAIL} log line(s) for each pod above saved under ${REPORT_DIR}/<pod>/{describe.txt,workload.yaml,logs.txt})"
+      md "_\`describe\`, workload YAML, and last ${LOGS_TAIL} log line(s) for each pod above saved under \`${REPORT_DIR}/<pod>/\` (\`describe.txt\`, \`workload.yaml\`, \`logs.txt\`)._"
     fi
   fi
 

@@ -156,11 +156,14 @@ get it) — parsing code must never assume a marker is present.
   Ctrl-C via the `CREATED_DEBUG_PODS` array + EXIT trap).
 - `dxo2_services_check.sh` issues `kubectl get`/`kubectl describe`/
   `kubectl logs` only — never create/patch/delete/exec. `describe`/
-  `logs` only ever run against pods already classified WARN/CRIT
-  (`fetch_unhealthy_pod_diagnostics()`, gated by `--logs-tail`, default
-  1000 lines, `0` disables it) — output goes to a `<pod-name>/` directory
-  (`describe.txt`, `logs.txt`) under the report directory, anonymized
-  like everything else under `--anonymize`.
+  `logs`, and a `get <deployment|statefulset|daemonset> -o yaml` for the
+  owning workload, only ever run against pods already classified
+  WARN/CRIT (`fetch_unhealthy_pod_diagnostics()`, gated by `--logs-tail`,
+  default 1000 lines, `0` disables it) — output goes to a `<pod-name>/`
+  directory (`describe.txt`, `workload.yaml`, `logs.txt`) under the
+  report directory, anonymized like everything else under `--anonymize`.
+  The workload YAML is cached per component (`WORKLOAD_YAML_CACHE`) so N
+  unhealthy pods sharing one Deployment/StatefulSet only fetch it once.
 
 ## Testing Methodology
 

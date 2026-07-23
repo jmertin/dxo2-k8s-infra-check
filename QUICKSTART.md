@@ -184,10 +184,12 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
    ```
 
 4. If a pod looks unhealthy, you don't need a second run to see why - a
-   `kubectl describe` and the last 1000 log lines for every WARN/CRIT
-   pod are collected automatically (still read-only, only touches
-   already-unhealthy pods). Override the line count, or turn it off
-   entirely for a quick summary-only pass:
+   `kubectl describe`, the owning Deployment/StatefulSet/DaemonSet's full
+   YAML (its *configured* resource requests/limits, not just what the
+   pod happened to get scheduled with), and the last 1000 log lines for
+   every WARN/CRIT pod are collected automatically (still read-only,
+   only touches already-unhealthy pods). Override the line count, or
+   turn it off entirely for a quick summary-only pass:
 
    ```sh
    ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 200
@@ -201,9 +203,10 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
      plain text, matches the console output.
    - `dxo2_services_check_reports/<timestamp>/pods.csv` - one row per pod,
      for trending across runs.
-   - `dxo2_services_check_reports/<timestamp>/<pod-name>/describe.txt` and
-     `.../<pod-name>/logs.txt` - one directory per unhealthy (WARN or
-     CRIT) pod, unless `--logs-tail 0` was passed.
+   - `dxo2_services_check_reports/<timestamp>/<pod-name>/describe.txt`,
+     `.../<pod-name>/workload.yaml`, and `.../<pod-name>/logs.txt` - one
+     directory per unhealthy (WARN or CRIT) pod, unless `--logs-tail 0`
+     was passed.
 
 6. Exit code doubles as a quick health signal for scripting: `0` = every
    pod healthy, `3` = at least one WARN/CRIT pod found, `2` = couldn't

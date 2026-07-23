@@ -318,10 +318,11 @@ confirmed against a real cluster.
 3. Collects Deployment/StatefulSet/DaemonSet rollout status (ready vs.
    desired replicas) and PersistentVolumeClaim status (Bound/Pending/...).
 4. Collects recent namespace Warning events.
-5. Unless `--logs-tail 0` was given, collects a `kubectl describe pod`
-   and the last N log lines (current and, if available, previous-
-   instance) for every unhealthy (WARN or CRIT) pod, each written to its
-   own `<pod-name>/` directory under the report directory (`describe.txt`,
+5. Unless `--logs-tail 0` was given, collects a `kubectl describe pod`,
+   the owning Deployment/StatefulSet/DaemonSet's full YAML, and the last
+   N log lines (current and, if available, previous-instance) for every
+   unhealthy (WARN or CRIT) pod, each written to its own `<pod-name>/`
+   directory under the report directory (`describe.txt`, `workload.yaml`,
    `logs.txt`) - see "Per-pod diagnostics" below.
 6. Writes the same dual `summary.txt`/`summary.md` report format as
    `dxo2_infra_eval.sh`, plus a `pods.csv` for trending, and exits 3 if
@@ -334,7 +335,15 @@ For every pod classified WARN or CRIT, a `<pod-name>/` directory is
 created directly under the report directory containing:
 
 - `describe.txt` — the full `kubectl describe pod` output (events,
-  container statuses, resource requests/limits, volume mounts, etc.).
+  container statuses, resource requests/limits *as actually scheduled*,
+  volume mounts, etc.).
+- `workload.yaml` — the full YAML of whichever Deployment/StatefulSet/
+  DaemonSet owns the pod (matched by the same component-name heuristic
+  used for grouping) - this is the *configured* resource requests/limits
+  and everything else in the pod template, independent of what any one
+  replica happened to get scheduled with. Fetched once per component and
+  reused across every unhealthy pod sharing it (e.g. three CrashLooping
+  replicas of the same Deployment don't trigger three fetches).
 - `logs.txt` — the last `--logs-tail` lines (default 1000) of that pod's
   logs, both the current container instance and, if one exists, the
   previous instance (covers a pod that just restarted).
@@ -398,7 +407,7 @@ Override with `--anon-map-dir <path>` / `--anon-prefix <text>`.
 | `dxo2_infra_eval_node_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `dxo2_services_check.sh` | DX O2 service health check script |
 | `dxo2_services_check.conf.example` | Config template - copy to `dxo2_services_check.conf` (git-ignored) to override defaults |
-| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod-name>/{describe.txt,logs.txt}` per unhealthy pod (unless `--logs-tail 0`) |
+| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod-name>/{describe.txt,workload.yaml,logs.txt}` per unhealthy pod (unless `--logs-tail 0`) |
 | `dxo2_services_check_anon_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `QUICKSTART.md` | Minimal steps to run both tools |
 | `CHANGELOG.md` | Dated history of changes |

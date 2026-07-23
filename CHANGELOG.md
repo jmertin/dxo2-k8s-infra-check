@@ -606,3 +606,35 @@ CRIT); `--logs-tail 0` producing no per-pod directories at all; and
 `--anonymize` correctly redacting both the per-pod directory name and
 the `describe.txt`/`logs.txt` content (a real component name embedded in
 a fake `describe` events line, redacted to its anon id).
+
+2026-07-23 - Added `workload.yaml` to the per-unhealthy-pod diagnostics
+in `dxo2_services_check.sh` - the full YAML of whichever Deployment/
+StatefulSet/DaemonSet owns the pod, captured alongside `describe.txt`
+and `logs.txt`, so the report shows the *configured* resource
+requests/limits (the pod template), not just what one replica happened
+to get scheduled with (which `describe.txt` alone already covered but
+only from the scheduled-pod side).
+- New `fetch_workload_yaml_for_component()`: tries `kubectl get
+  <deployment|statefulset|daemonset> <component> -o yaml` in that order
+  (same generic component-name heuristic used everywhere else in this
+  script) and writes whichever one exists, or a clear "not found"
+  message if none do. Cached per component
+  (`WORKLOAD_YAML_CACHE`) so multiple unhealthy pods sharing one
+  workload (e.g. 3 CrashLooping replicas of the same Deployment) only
+  trigger one fetch, not one per pod.
+- No new `kubectl` verb - `get -o yaml` is still just `get`, already
+  covered by the existing safety model.
+- Updated the script's header comment, `--help`, the report's
+  "saved under" note, `README.md`, `QUICKSTART.md`, and `CLAUDE.md`.
+
+Verified with a mocked `kubectl` covering: a Deployment-backed pod and a
+StatefulSet-backed pod each getting the correct owning workload's YAML
+(not the other's, and not the bare `--no-headers` listing output used
+by the existing rollout-status collector - an actual bug caught in the
+first mock draft, where the fake `kubectl`'s `deployment`/`statefulset`
+cases didn't distinguish a "get <name> -o yaml" call from a "list
+--no-headers" call and returned listing output for any unrecognized
+name); two pods sharing the same Deployment reusing the cached YAML
+instead of re-fetching; a component with no matching workload producing
+the "not found" message; and `--anonymize` correctly redacting the real
+component name inside `workload.yaml`'s content.
