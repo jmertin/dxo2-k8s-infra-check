@@ -705,3 +705,8 @@ bug fix above); RBAC denied (one warning, `processes.txt` says skipped,
 `auth can-i` call made at all); and `--anonymize` correctly redacting
 the real component name embedded in a fake process's command line
 inside `processes.txt`.
+
+**Confirmed working**: the user validated this change (exec-based
+`processes.txt` collection, including the `ps`/`/proc`-fallback
+behavior and RBAC handling) against their own test system before this
+was merged from `dev` into `master`.
