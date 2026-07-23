@@ -13,12 +13,13 @@
 #               ./dxo2_services_check.sh --help
 #
 # Safety:       READ-ONLY by design, safe against a live production cluster:
-#                 - Only `kubectl get`/`kubectl logs` are ever issued - no
-#                   create/delete/patch/exec/cordon/drain, nothing that
-#                   changes cluster state.
-#                 - `kubectl logs` is only used when explicitly requested
-#                   via --logs-tail, and only against pods already flagged
-#                   unhealthy - still read-only, just opt-in.
+#                 - Only `kubectl get`/`kubectl describe`/`kubectl logs` are
+#                   ever issued - no create/delete/patch/exec/cordon/drain,
+#                   nothing that changes cluster state.
+#                 - `kubectl describe`/`kubectl logs` are only ever run
+#                   against pods already flagged unhealthy (WARN or CRIT) -
+#                   still read-only, controlled by --logs-tail (default
+#                   1000 lines; 0 disables this collection entirely).
 #                 - --anonymize replaces every real component/workload/PVC
 #                   name with a "componentN" label throughout the report
 #                   (console, run.log, summary.txt/md, pods.csv, per-pod
@@ -72,7 +73,7 @@ NAMESPACE=""
 KUBECONFIG_ARG=""
 OUTPUT_BASE_DIR="${SCRIPT_DIR}/dxo2_services_check_reports"
 CONFIG_FILE="${SCRIPT_DIR}/dxo2_services_check.conf"
-LOGS_TAIL=0
+LOGS_TAIL=1000
 EVENTS_LIMIT=20
 RESTART_WARN_COUNT=5
 
@@ -245,8 +246,11 @@ Options:
   -k, --kubeconfig <path>  kubeconfig file to use (default: \$KUBECONFIG or ~/.kube/config)
   -o, --output-dir <path>  Directory to write reports to (default: ${OUTPUT_BASE_DIR})
   -c, --config <path>      Config file to source (default: ${CONFIG_FILE})
-  -l, --logs-tail <N>      Fetch the last N log lines (read-only) for every
-                            unhealthy (CRIT) pod found - disabled by default (0)
+  -l, --logs-tail <N>      For every unhealthy (WARN or CRIT) pod found, collect a
+                            'kubectl describe pod' and the last N log lines (both
+                            read-only) into <output-dir>/<timestamp>/<pod>/ -
+                            describe.txt and logs.txt. Default: ${LOGS_TAIL}. 0 disables
+                            this collection entirely.
 
   --anonymize replaces every real component/workload/PVC name with a
   plain "${ANON_PREFIX}N" label everywhere in the report/log output - for
@@ -261,9 +265,9 @@ Options:
 
   -h, --help                Show this help and exit
 
-Safety: READ-ONLY. Only 'kubectl get' and, if --logs-tail is used, read-only
-'kubectl logs' are ever issued. Nothing is created, deleted, patched, or
-exec'd into.
+Safety: READ-ONLY. Only 'kubectl get', 'kubectl describe', and 'kubectl logs'
+are ever issued (the latter two only for unhealthy pods, per --logs-tail).
+Nothing is created, deleted, patched, or exec'd into.
 EOF
 }
 
@@ -311,7 +315,7 @@ while [[ $# -gt 0 ]]; do
     -n|--namespace) NAMESPACE="${2:-}"; shift 2 ;;
     -k|--kubeconfig) KUBECONFIG_ARG="${2:-}"; shift 2 ;;
     -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
-    -l|--logs-tail) LOGS_TAIL="${2:-0}"; shift 2 ;;
+    -l|--logs-tail) LOGS_TAIL="${2:-1000}"; shift 2 ;;
     --anonymize) ANONYMIZE_NAMES=1; shift ;;
     --anon-prefix) ANON_PREFIX="${2:-}"; shift 2 ;;
     --anon-map-dir) ANON_MAP_DIR="${2:-}"; shift 2 ;;
@@ -619,25 +623,30 @@ collect_events() {
   fi
 }
 
-fetch_crit_pod_logs() {
+fetch_unhealthy_pod_diagnostics() {
   [[ "$LOGS_TAIL" -le 0 ]] && return
-  local entry name comp log_name content
+  local entry name comp pod_dir describe_content logs_content
   for entry in "${UNHEALTHY_PODS[@]}"; do
     IFS='|' read -r name comp _ready _total _status _restarts verdict _reason <<<"$entry"
-    [[ "$verdict" != "CRIT" ]] && continue
-    log_info "Fetching last ${LOGS_TAIL} log line(s) for CRIT pod ${name} (read-only)..."
-    # Redacted at write time (filename AND content) - the log body itself
-    # is arbitrary application output and may reference other real
+    log_info "Collecting 'describe' and the last ${LOGS_TAIL} log line(s) for unhealthy pod ${name} (verdict=${verdict}, read-only)..."
+    # Directory name (and all file content within it) redacted the same
+    # way as every other output - describe/log output is arbitrary
+    # Kubernetes/application text and may reference other real
     # component/PVC names already known to REDACT_MAP, same best-effort
     # coverage as dxo2_infra_eval.sh's raw per-host logs.
-    log_name="$(redact "$name")"
-    content="$(
+    pod_dir="${REPORT_DIR}/$(redact "$name")"
+    mkdir -p "$pod_dir"
+
+    describe_content="$(kube describe pod "$name" -n "$NAMESPACE" 2>/dev/null || printf '(kubectl describe failed, or the pod no longer exists)\n')"
+    printf '%s\n' "$(redact "$describe_content")" >"${pod_dir}/describe.txt"
+
+    logs_content="$(
       printf '=== %s (previous container instance, if any) ===\n' "$name"
       kube logs -n "$NAMESPACE" "$name" --all-containers --tail="$LOGS_TAIL" --previous 2>/dev/null || printf '(no previous instance / not available)\n'
       printf '\n=== %s (current container instance) ===\n' "$name"
       kube logs -n "$NAMESPACE" "$name" --all-containers --tail="$LOGS_TAIL" 2>/dev/null || printf '(logs not available)\n'
     )"
-    printf '%s\n' "$(redact "$content")" >"${REPORT_DIR}/${log_name}.log"
+    printf '%s\n' "$(redact "$logs_content")" >"${pod_dir}/logs.txt"
   done
 }
 
@@ -669,7 +678,7 @@ main() {
   collect_pvcs
   collect_events
   write_anon_map_file
-  fetch_crit_pod_logs
+  fetch_unhealthy_pod_diagnostics
 
   report ""
   report "--- Components at a glance -----------------------------------------"
@@ -721,8 +730,8 @@ main() {
       md "| ${name} | ${comp} | ${ready}/${total} | ${status} | ${restarts} | ${verdict} | ${reason} |"
     done
     if [[ "$LOGS_TAIL" -gt 0 ]]; then
-      report "  (Log excerpts for CRIT pods saved under ${REPORT_DIR}/<pod>.log)"
-      md "_Log excerpts for CRIT pods saved under \`${REPORT_DIR}\`._"
+      report "  ('describe' + last ${LOGS_TAIL} log line(s) for each pod above saved under ${REPORT_DIR}/<pod>/{describe.txt,logs.txt})"
+      md "_\`describe\` + last ${LOGS_TAIL} log line(s) for each pod above saved under \`${REPORT_DIR}/<pod>/\` (\`describe.txt\`, \`logs.txt\`)._"
     fi
   fi
 

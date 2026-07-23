@@ -302,11 +302,12 @@ confirmed against a real cluster.
 
 ### Safety model - this is READ-ONLY
 
-- Only `kubectl get` is ever issued for data collection - no
-  create/patch/delete/exec, nothing that changes cluster state.
-- `kubectl logs` is only used if you explicitly pass `--logs-tail <N>`,
-  and only against pods already classified unhealthy - still read-only,
-  just opt-in.
+- Only `kubectl get`/`kubectl describe`/`kubectl logs` are ever issued -
+  no create/patch/delete/exec, nothing that changes cluster state.
+- `kubectl describe`/`kubectl logs` are only ever run against pods
+  already classified unhealthy (WARN or CRIT) - still entirely
+  read-only, controlled by `--logs-tail <N>` (default 1000 lines; `0`
+  disables this collection entirely).
 
 ### How it works
 
@@ -317,12 +318,33 @@ confirmed against a real cluster.
 3. Collects Deployment/StatefulSet/DaemonSet rollout status (ready vs.
    desired replicas) and PersistentVolumeClaim status (Bound/Pending/...).
 4. Collects recent namespace Warning events.
-5. If `--logs-tail <N>` was given, fetches the last N lines (current and,
-   if available, previous-instance) of logs for every CRIT pod.
+5. Unless `--logs-tail 0` was given, collects a `kubectl describe pod`
+   and the last N log lines (current and, if available, previous-
+   instance) for every unhealthy (WARN or CRIT) pod, each written to its
+   own `<pod-name>/` directory under the report directory (`describe.txt`,
+   `logs.txt`) - see "Per-pod diagnostics" below.
 6. Writes the same dual `summary.txt`/`summary.md` report format as
    `dxo2_infra_eval.sh`, plus a `pods.csv` for trending, and exits 3 if
    any unhealthy pod was found (0 if all healthy, 2 if the cluster or
    namespace couldn't be reached).
+
+### Per-pod diagnostics (`--logs-tail`, on by default)
+
+For every pod classified WARN or CRIT, a `<pod-name>/` directory is
+created directly under the report directory containing:
+
+- `describe.txt` — the full `kubectl describe pod` output (events,
+  container statuses, resource requests/limits, volume mounts, etc.).
+- `logs.txt` — the last `--logs-tail` lines (default 1000) of that pod's
+  logs, both the current container instance and, if one exists, the
+  previous instance (covers a pod that just restarted).
+
+On by default (`LOGS_TAIL=1000`) since this is exactly the detail needed
+to diagnose *why* a pod is unhealthy without a second manual `kubectl`
+round-trip. Pass `--logs-tail 0` to disable it entirely (e.g. for a very
+large number of unhealthy pods where you just want the summary first).
+Both the directory name and file contents are anonymized under
+`--anonymize`, same as everything else in the report.
 
 ### Requirements
 
@@ -334,7 +356,8 @@ confirmed against a real cluster.
 ```sh
 cp dxo2_services_check.conf.example dxo2_services_check.conf   # optional, adjust as needed
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> [options]
-./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 50
+./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 200  # override the default 1000 lines
+./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --logs-tail 0           # skip per-pod describe/logs collection
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --anonymize
 ./dxo2_services_check.sh --help
 ```
@@ -375,7 +398,7 @@ Override with `--anon-map-dir <path>` / `--anon-prefix <text>`.
 | `dxo2_infra_eval_node_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `dxo2_services_check.sh` | DX O2 service health check script |
 | `dxo2_services_check.conf.example` | Config template - copy to `dxo2_services_check.conf` (git-ignored) to override defaults |
-| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod>.log` (only if `--logs-tail` used) |
+| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod-name>/{describe.txt,logs.txt}` per unhealthy pod (unless `--logs-tail 0`) |
 | `dxo2_services_check_anon_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `QUICKSTART.md` | Minimal steps to run both tools |
 | `CHANGELOG.md` | Dated history of changes |

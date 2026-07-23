@@ -18,9 +18,14 @@
 # non-interactive contexts (e.g. cron).
 NAMESPACE="dxi"
 
-# Number of log lines (read-only "kubectl logs --tail=N") to fetch for
-# every pod classified CRIT. 0 disables log fetching entirely (default).
-LOGS_TAIL=0
+# For every pod classified WARN or CRIT, collect a "kubectl describe pod"
+# and this many lines of "kubectl logs --tail=N" (both read-only) into
+# <output-dir>/<timestamp>/<pod-name>/{describe.txt,logs.txt}. On by
+# default (1000 lines) - this is exactly the detail needed to diagnose an
+# unhealthy pod without a second manual kubectl round-trip. Set to 0 to
+# disable this collection entirely (e.g. for a quick summary-only pass
+# against a namespace with many unhealthy pods).
+LOGS_TAIL=1000
 
 # Maximum number of recent namespace Warning events to display.
 EVENTS_LIMIT=20

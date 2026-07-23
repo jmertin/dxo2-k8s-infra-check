@@ -154,8 +154,13 @@ get it) — parsing code must never assume a marker is present.
   `--debug-pod`'s `create`/`exec`/`delete` on its own short-lived Pod
   (RBAC-checked upfront, tracked for best-effort cleanup on exit/error/
   Ctrl-C via the `CREATED_DEBUG_PODS` array + EXIT trap).
-- `dxo2_services_check.sh` issues `kubectl get`/`kubectl logs` only —
-  never create/patch/delete/exec.
+- `dxo2_services_check.sh` issues `kubectl get`/`kubectl describe`/
+  `kubectl logs` only — never create/patch/delete/exec. `describe`/
+  `logs` only ever run against pods already classified WARN/CRIT
+  (`fetch_unhealthy_pod_diagnostics()`, gated by `--logs-tail`, default
+  1000 lines, `0` disables it) — output goes to a `<pod-name>/` directory
+  (`describe.txt`, `logs.txt`) under the report directory, anonymized
+  like everything else under `--anonymize`.
 
 ## Testing Methodology
 

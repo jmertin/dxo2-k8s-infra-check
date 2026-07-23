@@ -571,3 +571,38 @@ reusing an existing component's anon id where applicable; per-pod log
 content anonymized (a fetched log line referencing a real PVC name by
 substring, confirmed redacted); a full run with `--anonymize` unset
 confirming zero regression (real names throughout, unchanged exit code).
+
+2026-07-23 - `dxo2_services_check.sh` now collects a `kubectl describe`
+and the last 1000 log lines for every unhealthy pod by default, each
+into its own directory under the report directory.
+- Renamed `fetch_crit_pod_logs()` to `fetch_unhealthy_pod_diagnostics()`
+  and broadened it from CRIT-only to every pod in `UNHEALTHY_PODS`
+  (WARN and CRIT) - "unhealthy" is the term already used for that bucket
+  throughout the report, and a WARN pod (e.g. high restart count, not
+  yet ready) is just as worth a `describe`/log look as a CRIT one.
+- Added a `kubectl describe pod` call per unhealthy pod alongside the
+  existing log fetch - previously only logs were collected, and only
+  under an opt-in flag.
+- Changed the output layout from a single flat `<pod>.log` file to a
+  `<pod-name>/` directory per unhealthy pod, containing `describe.txt`
+  and `logs.txt` separately - clearer than one file mixing two very
+  different kinds of output, and room to add more artifacts later
+  without another layout change.
+- `--logs-tail`'s default changed from `0` (opt-in, CRIT-only, logs-only)
+  to `1000` (on by default) - this is exactly the detail needed to
+  diagnose *why* a pod is unhealthy without a second manual `kubectl`
+  round-trip, and `0` still fully disables it for a summary-only pass.
+  Both the directory name and file contents go through `redact()` the
+  same as every other output, so `--anonymize` covers this too.
+- Updated the script's header comment (`kubectl describe` added to the
+  "only these verbs" safety list), `--help`, `README.md`, `QUICKSTART.md`,
+  `dxo2_services_check.conf.example`, and `CLAUDE.md`.
+
+Verified with a mocked `kubectl` (get/describe/logs) covering: a WARN pod
+(high restart count, still Running) and a CRIT pod (CrashLoopBackOff)
+both getting their own `describe.txt`/`logs.txt` directory with no flag
+needed (confirming the new default-on behavior covers WARN, not just
+CRIT); `--logs-tail 0` producing no per-pod directories at all; and
+`--anonymize` correctly redacting both the per-pod directory name and
+the `describe.txt`/`logs.txt` content (a real component name embedded in
+a fake `describe` events line, redacted to its anon id).
