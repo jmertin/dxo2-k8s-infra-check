@@ -758,3 +758,8 @@ found" like the existing PVC/workload sections, not a failure); and
 `--anonymize` correctly redacting the Ingress name, both hostnames, the
 external VIP, and the Service name sharing an id with its component,
 while leaving `ClusterIP` alone as designed.
+
+**Confirmed working**: the user validated this change (the
+Communication map's Ingress/Service tables, ready-endpoint flagging, and
+`--anonymize` behavior) against their own test system before this was
+merged from `dev` into `master`.
