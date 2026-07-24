@@ -181,6 +181,25 @@ get it) — parsing code must never assume a marker is present.
   text like `processes.txt`'s per-container sections — append separator
   newlines *outside* the `$(...)`, not inside the `printf` format fed to
   it, or they silently vanish.
+- **Communication map** (`collect_ingresses()`/`collect_services()`):
+  pure `kubectl get` against `Ingress`/`Service`/`Endpoints` — no new
+  RBAC beyond what this script already needs. One combined,
+  `|`-separated `jsonpath` query per resource (not one call per field)
+  keeps this to ~1-2 kubectl round-trips per Ingress/Service rather than
+  four or five. **CSV-row gotcha**: `INGRESS_TABLE`/`SERVICES_TABLE` rows
+  are comma-separated (same convention as `WORKLOADS_TABLE`/`PVC_TABLE`),
+  so any *field* that can itself contain multiple values (a multi-host
+  Ingress) must be internally joined with something other than `,` — use
+  `;` and expand it back to `, ` only at display time — or it silently
+  shifts every later field when the row is parsed back with `IFS=','`.
+  A Service backed by zero ready `Endpoints` is flagged even though the
+  Service object's own status never says so — computed by counting `R`/
+  `N` markers emitted per `subsets[*].addresses`/`notReadyAddresses`
+  entry, not by trusting a status field that doesn't exist for this.
+  Anonymizes Ingress/Service names and FQDN/VIP addresses the same way
+  as everything else; a Service's `ClusterIP` is deliberately left
+  unredacted (internal-only address from the cluster's own Service CIDR,
+  not real network topology).
 
 ## Testing Methodology
 

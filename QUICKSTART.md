@@ -202,7 +202,11 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
 
 5. Read the output - same layout as `dxo2_infra_eval.sh`:
    - `dxo2_services_check_reports/<timestamp>/summary.md` - clean Markdown,
-     safe to view outside a terminal (e.g. Windows).
+     safe to view outside a terminal (e.g. Windows). Includes a
+     "Communication map" section (always collected, no flag needed):
+     Ingress rules (host/FQDN, TLS, LB address, backend service:port)
+     and Services (type, ClusterIP, external-IP/VIP, ports, selector,
+     ready-vs-total Endpoints).
    - `dxo2_services_check_reports/<timestamp>/summary.txt` - colourized
      plain text, matches the console output.
    - `dxo2_services_check_reports/<timestamp>/pods.csv` - one row per pod,
@@ -253,3 +257,14 @@ name. Keep that file to yourself - it's already `.gitignore`'d and
   pod's `processes.txt` would say the collection was skipped, not that
   it failed per-container). Not a bug - `describe.txt`/`workload.yaml`/
   `logs.txt` are unaffected either way.
+- The "Communication map" section shows no Ingress or Services at all ->
+  either none exist in that namespace (common if DX O2's Ingress/Service
+  objects live in a different namespace than the one you pointed `-n`
+  at), or a `kubectl get ingress`/`kubectl get svc` RBAC grant is
+  missing - this degrades to "None found" either way, same as an empty
+  PVC/workload list, rather than failing the run.
+- A Service in the communication map shows `ready=0/N` (highlighted red)
+  -> that Service currently has zero ready backend Pods to route traffic
+  to, regardless of what `kubectl get svc` alone would suggest - cross-
+  check the "Unhealthy pods" section above for pods matching that
+  Service's selector.

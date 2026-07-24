@@ -35,10 +35,17 @@
 #                   this one collection step. Disable entirely with
 #                   --no-exec-processes (no exec attempted, no pods/exec
 #                   permission needed at all).
-#                 - --anonymize replaces every real component/workload/PVC
-#                   name with a "componentN" label throughout the report
-#                   (console, run.log, summary.txt/md, pods.csv, per-pod
-#                   logs), for output that will be shared with someone who
+#                 - Also collects a "communication map": Ingress rules
+#                   (host/FQDN, TLS, LB address, backend Service:port)
+#                   and Service resources (type, ClusterIP, external-IP/
+#                   VIP, ports, selector, ready-vs-total Endpoints) - pure
+#                   `kubectl get` against standard resources, no new RBAC
+#                   beyond what this script already needs.
+#                 - --anonymize replaces every real component/workload/PVC/
+#                   Ingress/Service/FQDN/VIP name or address with a
+#                   "componentN" label throughout the report (console,
+#                   run.log, summary.txt/md, pods.csv, per-pod logs), for
+#                   output that will be shared with someone who
 #                   shouldn't see real service naming. Off by default; the
 #                   real-identity lookup table is written OUTSIDE the
 #                   report directory.
@@ -102,10 +109,11 @@ RESTART_WARN_COUNT=5
 # logs and skip process listing entirely.
 COLLECT_PROCESS_LIST=1
 
-# Anonymization: replaces real component/workload/PVC names with a plain
-# "${ANON_PREFIX}N" label everywhere in the report/log output - for runs
-# whose output goes to a customer/support ticket that shouldn't show real
-# service/product naming. Off by default. See --anonymize in --help.
+# Anonymization: replaces real component/workload/PVC/Ingress/Service
+# names and FQDN/VIP addresses with a plain "${ANON_PREFIX}N" label
+# everywhere in the report/log output - for runs whose output goes to a
+# customer/support ticket that shouldn't show real service/product
+# naming or network topology. Off by default. See --anonymize in --help.
 ANONYMIZE_NAMES=0
 ANON_PREFIX="component"
 ANON_MAP_DIR="${SCRIPT_DIR}/dxo2_services_check_anon_maps"
@@ -136,9 +144,9 @@ join_sp() { local IFS=' '; printf '%s' "$*"; }
 # single real-string -> "componentN" substitution map applied at every
 # output boundary (log_*/report/md/write_csv_row/per-pod log writes)
 # rather than at each individual call site that builds a message
-# containing a real component/workload/PVC name. Left empty (and
-# redact() a plain passthrough) unless --anonymize is set, so this costs
-# nothing on a normal run.
+# containing a real component/workload/PVC/Ingress/Service/FQDN/VIP
+# name or address. Left empty (and redact() a plain passthrough) unless
+# --anonymize is set, so this costs nothing on a normal run.
 # ---------------------------------------------------------------------------
 declare -A REDACT_MAP=()
 declare -a REDACT_KEYS_SORTED=()
@@ -191,7 +199,7 @@ redact() {
 # REPORT_DIR (default: a sibling "dxo2_services_check_anon_maps/"
 # directory next to dxo2_services_check_reports/, not nested inside it)
 # so the report directory stays safe to hand to whoever shouldn't see
-# real component/workload/PVC names.
+# real component/workload/PVC/Ingress/Service/FQDN/VIP identifiers.
 write_anon_map_file() {
   [[ "$ANONYMIZE_NAMES" -eq 1 && "${#REDACT_MAP[@]}" -gt 0 ]] || return 0
   mkdir -p "$ANON_MAP_DIR"
@@ -223,7 +231,7 @@ write_anon_map_file() {
     done
   } >"$map_file"
   chmod 600 "$map_file" 2>/dev/null || true
-  log_ok "Anonymization enabled: component/workload/PVC names in this report are now '${ANON_PREFIX}N' labels. Real identities saved to ${map_file} - kept OUTSIDE the report directory; never share or commit that file."
+  log_ok "Anonymization enabled: component/workload/PVC/Ingress/Service/FQDN/VIP identifiers in this report are now '${ANON_PREFIX}N' labels. Real identities saved to ${map_file} - kept OUTSIDE the report directory; never share or commit that file."
 }
 
 log_info() {
@@ -291,13 +299,14 @@ Options:
       --no-exec-processes    Skip process-list collection entirely (no
                             exec attempted, no pods/exec permission needed)
 
-  --anonymize replaces every real component/workload/PVC name with a
-  plain "${ANON_PREFIX}N" label everywhere in the report/log output - for
-  runs whose output will be shared with someone who shouldn't see real
-  service/product naming. A lookup table re-identifying every label is
-  written OUTSIDE the report directory so it's never accidentally shared
+  --anonymize replaces every real component/workload/PVC/Ingress/Service
+  name and FQDN/VIP address with a plain "${ANON_PREFIX}N" label
+  everywhere in the report/log output - for runs whose output will be
+  shared with someone who shouldn't see real service/product naming or
+  network topology. A lookup table re-identifying every label is written
+  OUTSIDE the report directory so it's never accidentally shared
   alongside it:
-      --anonymize            Enable anonymized component/workload/PVC labels
+      --anonymize            Enable anonymized component/workload/PVC/etc. labels
       --anon-prefix <text>   Label prefix (default: ${ANON_PREFIX}) -> "${ANON_PREFIX}1", "${ANON_PREFIX}2", ...
       --anon-map-dir <path>  Where to write the real-identity lookup table
                             (default: ${ANON_MAP_DIR})
@@ -661,6 +670,98 @@ collect_pvcs() {
   log_ok "Collected ${n} PersistentVolumeClaim(s)."
 }
 
+# ---------------------------------------------------------------------------
+# Communication map: how traffic actually reaches these services, and what
+# each Service currently routes to. Pure "kubectl get" against standard,
+# universal resources (Ingress, Service, Endpoints) - no new RBAC beyond
+# what the rest of this script already needs, and no DX O2-specific
+# assumptions about naming (same "generic Kubernetes signals" philosophy as
+# the health classification above).
+# ---------------------------------------------------------------------------
+INGRESS_TABLE=""
+collect_ingresses() {
+  log_info "Collecting Ingress resources (external entry points)..."
+  local names name raw hosts lbaddr tlshosts backends rows=""
+  names="$(kube get ingress -n "$NAMESPACE" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)"
+  if [[ -z "$names" ]]; then
+    log_ok "No Ingress resources found in namespace '${NAMESPACE}'."
+    return
+  fi
+  local -a name_arr
+  IFS=' ' read -ra name_arr <<<"$names"
+  for name in "${name_arr[@]}"; do
+    anon_get_or_create "$name" "ingress"
+    # One combined jsonpath call per ingress (host(s), LB address, TLS
+    # hosts, path backends), "|"-separated - keeps this to one kubectl
+    # round-trip per resource instead of four. Multi-value fields (a
+    # multi-host Ingress) are joined with ";" rather than "," - the
+    # resulting row is itself comma-separated (same convention as
+    # WORKLOADS_TABLE/PVC_TABLE), so a "," inside one field would shift
+    # every field after it when the row is parsed back with IFS=','.
+    raw="$(kube get ingress "$name" -n "$NAMESPACE" -o jsonpath='{range .spec.rules[*]}{.host}{";"}{end}{"|"}{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}{"|"}{range .spec.tls[*]}{range .hosts[*]}{@}{";"}{end}{end}{"|"}{range .spec.rules[*].http.paths[*]}{.backend.service.name}:{.backend.service.port.number}{" "}{end}' 2>/dev/null)"
+    IFS='|' read -r hosts lbaddr tlshosts backends <<<"$raw"
+    hosts="${hosts%;}"; [[ -z "$hosts" ]] && hosts="(default backend - no host rule)"
+    tlshosts="${tlshosts%;}"
+    [[ -z "$lbaddr" ]] && lbaddr="NA"
+    [[ -z "$backends" ]] && backends="NA"
+    # Register every FQDN/VIP discovered so --anonymize catches them
+    # wherever they're mentioned (this table, raw resource dumps, etc.).
+    local h
+    local -a host_arr
+    IFS=';' read -ra host_arr <<<"$hosts"
+    for h in "${host_arr[@]}"; do
+      [[ -n "$h" ]] && anon_get_or_create "$h" "ingress-host"
+    done
+    [[ "$lbaddr" != "NA" ]] && anon_get_or_create "$lbaddr" "external-ip"
+    rows+="${name},${hosts},$([[ -n "$tlshosts" ]] && echo yes || echo no),${lbaddr},${backends% }"$'\n'
+  done
+  INGRESS_TABLE="$rows"
+  local n
+  n="$(printf '%s' "$rows" | grep -c . || true)"
+  log_ok "Collected ${n} Ingress resource(s)."
+}
+
+SERVICES_TABLE=""
+collect_services() {
+  log_info "Collecting Service resources (internal/external routing)..."
+  local names name raw type clusterip lbaddr externalip selector ports rows=""
+  local epraw ready notready
+  names="$(kube get svc -n "$NAMESPACE" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)"
+  if [[ -z "$names" ]]; then
+    log_ok "No Service resources found in namespace '${NAMESPACE}'."
+    return
+  fi
+  local -a name_arr
+  IFS=' ' read -ra name_arr <<<"$names"
+  for name in "${name_arr[@]}"; do
+    anon_get_or_create "$name" "service"
+    raw="$(kube get svc "$name" -n "$NAMESPACE" -o jsonpath='{.spec.type}{"|"}{.spec.clusterIP}{"|"}{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}{"|"}{.spec.externalIPs[0]}{"|"}{.spec.selector}{"|"}{range .spec.ports[*]}{.port}{":"}{.targetPort}{"/"}{.protocol}{" "}{end}' 2>/dev/null)"
+    IFS='|' read -r type clusterip lbaddr externalip selector ports <<<"$raw"
+    [[ -z "$type" ]] && type="NA"
+    [[ -z "$clusterip" ]] && clusterip="NA"
+    local external="${lbaddr:-${externalip:-NA}}"
+    selector="${selector#map[}"; selector="${selector%]}"
+    [[ -z "$selector" ]] && selector="(none)"
+    [[ -z "$ports" ]] && ports="NA"
+
+    # A Service's own health/liveness isn't classified OK/WARN/CRIT here
+    # (that would duplicate the per-pod verdicts above) - the ready/total
+    # endpoint count is the honest signal: 0 ready backends means this
+    # Service currently can't route traffic anywhere, whatever its own
+    # object status says.
+    epraw="$(kube get endpoints "$name" -n "$NAMESPACE" -o jsonpath='{range .subsets[*]}{range .addresses[*]}R{end}{range .notReadyAddresses[*]}N{end}{end}' 2>/dev/null)"
+    ready="$(printf '%s' "$epraw" | tr -cd 'R' | wc -c)"
+    notready="$(printf '%s' "$epraw" | tr -cd 'N' | wc -c)"
+
+    [[ "$external" != "NA" ]] && anon_get_or_create "$external" "external-ip"
+    rows+="${name},${type},${clusterip},${external},${ports% },${selector},${ready},$((ready + notready))"$'\n'
+  done
+  SERVICES_TABLE="$rows"
+  local n
+  n="$(printf '%s' "$rows" | grep -c . || true)"
+  log_ok "Collected ${n} Service resource(s)."
+}
+
 EVENTS_TEXT=""
 collect_events() {
   log_info "Collecting recent Warning events..."
@@ -860,7 +961,7 @@ main() {
   md "- **Entry point supplied:** ${ENTRY_HOST}"
   md "- **Namespace:** \`${NAMESPACE}\`"
   md "- **Report directory:** \`${REPORT_DIR}\`"
-  md "- **Anonymization:** $([[ $ANONYMIZE_NAMES -eq 1 ]] && echo "enabled - component/workload/PVC names replaced with \\\`${ANON_PREFIX}N\\\` labels" || echo "disabled")"
+  md "- **Anonymization:** $([[ $ANONYMIZE_NAMES -eq 1 ]] && echo "enabled - component/workload/PVC/Ingress/Service identifiers replaced with \\\`${ANON_PREFIX}N\\\` labels" || echo "disabled")"
 
   check_prerequisites
   verify_cluster_reachable
@@ -868,6 +969,8 @@ main() {
   collect_pods
   collect_workloads
   collect_pvcs
+  collect_ingresses
+  collect_services
   collect_events
   write_anon_map_file
   fetch_unhealthy_pod_diagnostics
@@ -965,6 +1068,55 @@ main() {
       report "$(printf '  %s%-40s %-12s %s%s' "$colour" "$pname" "$pstatus" "$pverdict" "$C_RST")"
       md "| ${pname} | ${pstatus} | ${pverdict} |"
     done <<<"$PVC_TABLE"
+  fi
+
+  report ""
+  report "--- Communication map (Ingress / Services / VIPs) --------------------"
+  md ""
+  md "## Communication map (Ingress / Services / VIPs)"
+  md ""
+  md "### Ingress (external entry points)"
+  md ""
+  report "  Ingress (external entry points):"
+  if [[ -z "$INGRESS_TABLE" ]]; then
+    report "    None found in namespace '${NAMESPACE}'."
+    md "None found in namespace \`${NAMESPACE}\`."
+  else
+    md "| Ingress | Host(s) | TLS | LB address | Backend(s) (service:port) |"
+    md "| --- | --- | --- | --- | --- |"
+    local iname ihosts itls ilb ibackends
+    while IFS=',' read -r iname ihosts itls ilb ibackends; do
+      [[ -z "$iname" ]] && continue
+      ihosts="${ihosts//;/, }"
+      report "$(printf '    %-25s host=%-35s tls=%-4s lb=%-16s backend=%s' "$iname" "$ihosts" "$itls" "$ilb" "$ibackends")"
+      md "| ${iname} | ${ihosts} | ${itls} | ${ilb} | ${ibackends} |"
+    done <<<"$INGRESS_TABLE"
+  fi
+
+  md ""
+  md "### Services (internal + external routing)"
+  md ""
+  report "  Services (internal + external routing):"
+  if [[ -z "$SERVICES_TABLE" ]]; then
+    report "    None found in namespace '${NAMESPACE}'."
+    md "None found in namespace \`${NAMESPACE}\`."
+  else
+    md "| Service | Type | ClusterIP | External-IP/VIP | Ports | Selector | Ready endpoints |"
+    md "| --- | --- | --- | --- | --- | --- | --- |"
+    local sname stype sclusterip sexternal sports sselector sready stotal scolour
+    while IFS=',' read -r sname stype sclusterip sexternal sports sselector sready stotal; do
+      [[ -z "$sname" ]] && continue
+      # A Service backed by zero ready endpoints can't route traffic
+      # anywhere right now, regardless of the Service object's own
+      # (always "healthy-looking") status - flagged red as a real signal,
+      # not decoration. A Service with zero endpoints ever configured
+      # (e.g. an ExternalName Service) is left uncoloured - "0 desired"
+      # isn't the same problem as "0 out of N ready".
+      scolour="$C_RST"
+      [[ "$stotal" -gt 0 && "$sready" -eq 0 ]] && scolour="$C_RED"
+      report "$(printf '    %s%-25s type=%-12s clusterIP=%-15s external=%-16s ports=%-20s selector=%-25s ready=%s/%s%s' "$scolour" "$sname" "$stype" "$sclusterip" "$sexternal" "$sports" "$sselector" "$sready" "$stotal" "$C_RST")"
+      md "| ${sname} | ${stype} | ${sclusterip} | ${sexternal} | ${sports} | ${sselector} | ${sready}/${stotal} |"
+    done <<<"$SERVICES_TABLE"
   fi
 
   report ""

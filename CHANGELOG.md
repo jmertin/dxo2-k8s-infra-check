@@ -710,3 +710,51 @@ inside `processes.txt`.
 `processes.txt` collection, including the `ps`/`/proc`-fallback
 behavior and RBAC handling) against their own test system before this
 was merged from `dev` into `master`.
+
+2026-07-24 - Added a "Communication map" section to
+`dxo2_services_check.sh`: Ingress rules (host/FQDN, TLS, LB address,
+backend `service:port`) and Service resources (type, `ClusterIP`,
+external-IP/VIP, ports, selector, ready-vs-total Endpoints), to help
+understand how traffic actually reaches these services internally and
+externally.
+- New `collect_ingresses()`/`collect_services()`, always run (no new
+  flag - pure `kubectl get` against `Ingress`/`Service`/`Endpoints`,
+  requiring no RBAC beyond what this script already needs). One
+  combined, `|`-separated `jsonpath` query per resource keeps this to
+  roughly one or two kubectl round-trips per Ingress/Service instead of
+  four or five separate calls.
+- A Service backed by zero ready Endpoints is flagged (red in the
+  console/`summary.txt`) regardless of what the Service object's own
+  status reports - the honest signal for "this Service currently can't
+  route traffic anywhere," computed from `Endpoints.subsets[*]`
+  addresses/notReadyAddresses rather than trusting a status field that
+  doesn't actually exist for this on a Service.
+- Ingress/Service names and FQDN/VIP addresses feed into the same
+  `--anonymize` machinery as everything else - a Service/workload
+  sharing a real name reuses the same anon id. `ClusterIP` is
+  deliberately left unredacted (an internal-only address from the
+  cluster's own Service CIDR, not real network topology).
+- Updated the script's header comment, `README.md` (new "Communication
+  map" subsection plus updated Anonymization section), `QUICKSTART.md`,
+  and `CLAUDE.md`.
+
+Found and fixed a real bug before it ever ran against real data: an
+Ingress with multiple hosts joins them with "," internally, but
+`INGRESS_TABLE`'s own rows are ALSO comma-separated (same convention as
+`WORKLOADS_TABLE`/`PVC_TABLE`) - a multi-host Ingress would have shifted
+every field after it when the row was parsed back with `IFS=','`. Fixed
+by joining multi-value fields with `;` internally and expanding back to
+`, ` only at display time.
+
+Verified with a mocked `kubectl` (ingress/svc/endpoints) covering: a
+multi-host, TLS-enabled Ingress with a LoadBalancer backend (confirmed
+correct host/TLS/LB/backend parsing after the comma-collision fix); two
+Services (one `LoadBalancer` with 2/2 ready endpoints, one headless
+`ClusterIP` with 0/1 ready endpoints, confirming the red-flag logic and
+that a genuine mock-string bug of my own - one extra `|` in a test
+fixture - was caught and wasn't mistaken for a product bug); the
+empty-state path (no Ingress/Service resources - degrades to "None
+found" like the existing PVC/workload sections, not a failure); and
+`--anonymize` correctly redacting the Ingress name, both hostnames, the
+external VIP, and the Service name sharing an id with its component,
+while leaving `ClusterIP` alone as designed.

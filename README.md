@@ -326,18 +326,49 @@ confirmed against a real cluster.
    OK/WARN/CRIT, grouped by the component-name heuristic above.
 3. Collects Deployment/StatefulSet/DaemonSet rollout status (ready vs.
    desired replicas) and PersistentVolumeClaim status (Bound/Pending/...).
-4. Collects recent namespace Warning events.
-5. Unless `--logs-tail 0` was given, collects a `kubectl describe pod`,
+4. Collects a communication map: Ingress rules (host/FQDN, TLS, LB
+   address, backend Service:port) and Service resources (type,
+   ClusterIP, external-IP/VIP, ports, selector, ready-vs-total
+   Endpoints) - see "Communication map" below.
+5. Collects recent namespace Warning events.
+6. Unless `--logs-tail 0` was given, collects a `kubectl describe pod`,
    the owning Deployment/StatefulSet/DaemonSet's full YAML, a
    running-process list (unless `--no-exec-processes`), and the last N
    log lines (current and, if available, previous-instance) for every
    unhealthy (WARN or CRIT) pod, each written to its own `<pod-name>/`
    directory under the report directory (`describe.txt`, `workload.yaml`,
    `processes.txt`, `logs.txt`) - see "Per-pod diagnostics" below.
-6. Writes the same dual `summary.txt`/`summary.md` report format as
+7. Writes the same dual `summary.txt`/`summary.md` report format as
    `dxo2_infra_eval.sh`, plus a `pods.csv` for trending, and exits 3 if
    any unhealthy pod was found (0 if all healthy, 2 if the cluster or
    namespace couldn't be reached).
+
+### Communication map
+
+A `## Communication map` section shows how traffic reaches these
+services and what each Service currently routes to, built entirely from
+standard `kubectl get` calls (`Ingress`, `Service`, `Endpoints`) - no new
+RBAC beyond what the rest of this script already needs, and no
+DX-O2-specific naming assumptions (same "generic Kubernetes signals"
+philosophy as the health classification).
+
+- **Ingress** table: ingress name, host(s)/FQDN, whether TLS is
+  configured, the Ingress's own load-balancer address (from
+  `.status.loadBalancer.ingress`), and the backend `service:port` each
+  path routes to.
+- **Services** table: name, type (`ClusterIP`/`NodePort`/
+  `LoadBalancer`/`ExternalName`), `ClusterIP`, external-IP/VIP (from
+  `.status.loadBalancer.ingress` or `.spec.externalIPs`), ports,
+  selector, and a live **ready-vs-total Endpoints** count. A Service
+  backed by zero ready endpoints is flagged (red in the console/
+  `summary.txt`) regardless of what the Service object's own status
+  says - that's the honest signal for "this Service currently can't
+  route traffic anywhere."
+
+This deliberately does not attempt to show actual service-to-service
+traffic flows (that needs a service mesh or packet-level observation,
+not static `kubectl get` output) - it shows what's *configured* to be
+reachable and how, which is what `kubectl get` can honestly answer.
 
 ### Per-pod diagnostics (`--logs-tail`, on by default)
 
@@ -410,13 +441,17 @@ See `QUICKSTART.md` for a walk-through.
 
 Same feature and design as `dxo2_infra_eval.sh`'s (see above), applied to
 this script's own identifiers: every real component name (derived from
-pod/Deployment/StatefulSet/DaemonSet naming), and every real
-PersistentVolumeClaim name, becomes a plain `component1`, `component2`,
-... label - consistently, everywhere: console output, `run.log`,
-`summary.txt`/`summary.md`, `pods.csv`, and any per-pod log fetched via
-`--logs-tail` (filename and content). A workload whose name matches an
-already-registered component (the common case) reuses the same label
-rather than getting a second one.
+pod/Deployment/StatefulSet/DaemonSet naming), every real
+PersistentVolumeClaim name, and every real Ingress/Service name and
+FQDN/VIP address (from the communication map) becomes a plain
+`component1`, `component2`, ... label - consistently, everywhere:
+console output, `run.log`, `summary.txt`/`summary.md`, `pods.csv`, and
+any per-pod diagnostics fetched via `--logs-tail` (`describe.txt`,
+`workload.yaml`, `processes.txt`, `logs.txt` - filenames and content). A
+workload or Service whose name matches an already-registered component
+(the common case) reuses the same label rather than getting a second
+one - deliberate: a Service and the Deployment behind it are the same
+real identity, and should read as such even anonymized.
 
 The generic `KNOWN_DXI_COMPONENTS` reference list (well-known public DX
 O2 chart names, not customer data) is deliberately **never** redacted,
@@ -429,6 +464,11 @@ The real-identity lookup table is written to
 not nested inside, `dxo2_services_check_reports/`), `chmod 600`'d, and
 git-ignored - same safety properties as `dxo2_infra_eval.sh`'s node map.
 Override with `--anon-map-dir <path>` / `--anon-prefix <text>`.
+
+Deliberately out of scope: a Service's `ClusterIP` - it's an
+internal-only address allocated from the cluster's own Service CIDR
+(commonly `10.96.0.0/12` by default), not something that reveals real
+network topology the way an external VIP or FQDN does.
 
 ## Files
 
