@@ -198,15 +198,24 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
    ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 200
    ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 0
    ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --no-exec-processes
+   ./dxo2_services_check.sh <your-api-server-or-bastion-fqdn-or-ip> -n dxi --no-helm-values
    ```
 
 5. Read the output - same layout as `dxo2_infra_eval.sh`:
    - `dxo2_services_check_reports/<timestamp>/summary.md` - clean Markdown,
-     safe to view outside a terminal (e.g. Windows). Includes a
-     "Communication map" section (always collected, no flag needed):
-     Ingress rules (host/FQDN, TLS, LB address, backend service:port)
-     and Services (type, ClusterIP, external-IP/VIP, ports, selector,
-     ready-vs-total Endpoints).
+     safe to view outside a terminal (e.g. Windows). Includes:
+     - A "Communication map" section (always collected, no flag needed):
+       Ingress rules (host/FQDN, TLS, LB address, backend service:port)
+       and Services (type, ClusterIP, external-IP/VIP, ports, selector,
+       ready-vs-total Endpoints).
+     - A "Deployment sizing (estimated)" section: total pod CPU/memory
+       requests in the namespace, an estimated Small/Medium/Large size
+       (Broadcom doesn't expose this as a setting anywhere, so it's
+       inferred), and the matching `BASELINE_RECOMMENDED_*` values to
+       copy into `dxo2_infra_eval.conf`.
+     - A "Helm chart(s) + configuration" section (needs the `helm` CLI -
+       skipped with a clear message if not installed): chart name,
+       version, app version, revision, and status per release.
    - `dxo2_services_check_reports/<timestamp>/summary.txt` - colourized
      plain text, matches the console output.
    - `dxo2_services_check_reports/<timestamp>/pods.csv` - one row per pod,
@@ -215,6 +224,12 @@ already `.gitignore`'d and `chmod 600`'d for that reason.
      `.../<pod-name>/workload.yaml`, `.../<pod-name>/processes.txt`, and
      `.../<pod-name>/logs.txt` - one directory per unhealthy (WARN or
      CRIT) pod, unless `--logs-tail 0` was passed.
+   - `dxo2_services_check_reports/<timestamp>/helm/<release>/metadata.txt`
+     and `.../helm/<release>/values.yaml` - one directory per Helm
+     release found, unless `--no-helm-values` was passed. **`values.yaml`
+     has password/secret/token/credential-looking values redacted
+     before it's ever written, but that's best-effort - review it
+     yourself before sharing a report outside your team.**
 
 6. Exit code doubles as a quick health signal for scripting: `0` = every
    pod healthy, `3` = at least one WARN/CRIT pod found, `2` = couldn't
@@ -268,3 +283,17 @@ name. Keep that file to yourself - it's already `.gitignore`'d and
   to, regardless of what `kubectl get svc` alone would suggest - cross-
   check the "Unhealthy pods" section above for pods matching that
   Service's selector.
+- The "Helm chart(s) + configuration" section says "None found" -> either
+  the `helm` CLI isn't installed on the machine running this script (an
+  upfront warning explains this), or there are genuinely no Helm
+  releases in the namespace you pointed `-n` at.
+- "Deployment sizing" says "below Small" -> the aggregate pod CPU/memory
+  requests in this namespace don't reach even the Small threshold - this
+  can be entirely normal for a partial/non-production install, or it may
+  mean you pointed `-n` at a namespace that doesn't hold the full DX O2
+  deployment. Not an error either way, just an honest "doesn't fit any
+  known tier."
+- Worried about secrets in `helm/<release>/values.yaml`? The redaction is
+  pattern-based (any key that looks like password/secret/token/
+  credential/API key), not a certified secret scanner - open the file
+  and check it yourself before sending it anywhere, every time.

@@ -115,6 +115,10 @@ NODE_MAP_CARDS_PER_ROW=3
 # Adjust to match the profile actually deployed in your environment - see
 # the DX O2 26.1 sizing guide:
 # https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1.html
+# dxo2_services_check.sh's "Deployment sizing (estimated)" report section
+# suggests the matching values for whatever it detects (Small/Medium/
+# Large) from actual pod resource requests in the DX O2 namespace - a
+# quicker, environment-aware alternative to reading the guide yourself.
 BASELINE_RECOMMENDED_CPU=51
 BASELINE_RECOMMENDED_MEM_GB=291
 BASELINE_RECOMMENDED_PODS=180

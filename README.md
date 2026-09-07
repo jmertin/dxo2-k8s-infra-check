@@ -370,6 +370,60 @@ traffic flows (that needs a service mesh or packet-level observation,
 not static `kubectl get` output) - it shows what's *configured* to be
 reachable and how, which is what `kubectl get` can honestly answer.
 
+### Helm chart(s) + configuration (`--no-helm-values` to disable)
+
+For every Helm release found in the target namespace (via the optional
+`helm` CLI - skipped with a clear message, not a failure, if not
+installed), a `<release>/` directory is created under
+`helm/` in the report directory containing:
+
+- `metadata.txt` — release metadata: chart name, chart version, app
+  version, revision, and status (`helm get metadata`).
+- `values.yaml` — the **user-supplied override values only**
+  (`helm get values`, deliberately *without* `-a`/`--all` - the full
+  computed defaults would be far larger and mostly chart boilerplate,
+  not "configuration" in any meaningful sense).
+
+**"No passwords" is enforced by pattern, not by certainty**: before
+`values.yaml` is ever written to disk, every line whose key looks like a
+password/secret/token/credential/API key/cert has its value replaced
+with `<REDACTED>` (case-insensitive key matching - see
+`redact_helm_values()`). This is a genuine safety net, but it is
+best-effort: a secret stored under an unusual or unexpected key name
+could still slip through. **Review `values.yaml` before sharing a
+report outside your team regardless** - the file itself says this too,
+in a comment header.
+
+Both the `helm/<release>/` directory name and file contents are
+anonymized under `--anonymize`, same as everything else - a release
+whose name matches an already-registered component reuses the same
+anon id.
+
+### Deployment sizing (estimated, always run)
+
+Broadcom's own documentation does not expose Small/Medium/Large sizing
+as a Helm value, installer parameter, or anything else readable from a
+running cluster - it's a planning/reference framework only (see the
+[DX O2 sizing guide](https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1.html)).
+This tool therefore **estimates** the deployment size by summing pod
+CPU/memory *requests* across the whole target namespace and comparing
+the total against `SIZE_SMALL/MEDIUM/LARGE_CPU/MEM_GB` in the config
+file (seeded from the sizing guide - verify against the guide for your
+exact installed version, since Broadcom's published numbers have
+shifted between releases). CPU is the primary signal: Broadcom's own
+guide has Medium and Large sharing the same recommended memory, so
+memory alone can only distinguish Small from Medium/Large, not those
+two from each other.
+
+The report also suggests the matching `BASELINE_RECOMMENDED_CPU`/
+`BASELINE_RECOMMENDED_MEM_GB` values to copy into
+`dxo2_infra_eval.conf`, so that tool's headroom comparison uses the
+baseline that actually matches what's installed here, instead of always
+assuming "Small" (`dxo2_infra_eval.sh`'s own default). This is
+deliberately a suggestion, not an automatic cross-script write - both
+tools stay independent and read-only, with no side effects on each
+other's files.
+
 ### Per-pod diagnostics (`--logs-tail`, on by default)
 
 For every pod classified WARN or CRIT, a `<pod-name>/` directory is
@@ -422,6 +476,8 @@ Both the directory name and file contents are anonymized under
   required - a missing grant is detected once upfront and just skips
   that one collection step; everything else (`get`/`describe`/`logs`)
   is unaffected. `--no-exec-processes` skips it without even checking.
+- Optional: the `helm` CLI, for Helm chart/values collection - skipped
+  with a clear message, not a failure, if not installed.
 
 ### Usage
 
@@ -431,6 +487,7 @@ cp dxo2_services_check.conf.example dxo2_services_check.conf   # optional, adjus
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> -n dxi --logs-tail 200  # override the default 1000 lines
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --logs-tail 0           # skip per-pod describe/workload/processes/logs collection
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --no-exec-processes     # keep describe/workload/logs, skip only the exec-based process list
+./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --no-helm-values        # skip Helm chart/values collection entirely
 ./dxo2_services_check.sh <api-server-or-bastion-fqdn-or-ip> --anonymize
 ./dxo2_services_check.sh --help
 ```
@@ -442,16 +499,18 @@ See `QUICKSTART.md` for a walk-through.
 Same feature and design as `dxo2_infra_eval.sh`'s (see above), applied to
 this script's own identifiers: every real component name (derived from
 pod/Deployment/StatefulSet/DaemonSet naming), every real
-PersistentVolumeClaim name, and every real Ingress/Service name and
-FQDN/VIP address (from the communication map) becomes a plain
-`component1`, `component2`, ... label - consistently, everywhere:
-console output, `run.log`, `summary.txt`/`summary.md`, `pods.csv`, and
-any per-pod diagnostics fetched via `--logs-tail` (`describe.txt`,
-`workload.yaml`, `processes.txt`, `logs.txt` - filenames and content). A
-workload or Service whose name matches an already-registered component
-(the common case) reuses the same label rather than getting a second
-one - deliberate: a Service and the Deployment behind it are the same
-real identity, and should read as such even anonymized.
+PersistentVolumeClaim name, every real Ingress/Service name and
+FQDN/VIP address (from the communication map), and every real Helm
+release/chart name becomes a plain `component1`, `component2`, ... label
+- consistently, everywhere: console output, `run.log`,
+`summary.txt`/`summary.md`, `pods.csv`, any per-pod diagnostics fetched
+via `--logs-tail` (`describe.txt`, `workload.yaml`, `processes.txt`,
+`logs.txt`), and the `helm/<release>/` directory (name and content). A
+workload, Service, or Helm release whose name matches an
+already-registered component (the common case) reuses the same label
+rather than getting a second one - deliberate: a Service, the Deployment
+behind it, and the Helm release that installed it are the same real
+identity, and should read as such even anonymized.
 
 The generic `KNOWN_DXI_COMPONENTS` reference list (well-known public DX
 O2 chart names, not customer data) is deliberately **never** redacted,
@@ -480,7 +539,7 @@ network topology the way an external VIP or FQDN does.
 | `dxo2_infra_eval_node_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `dxo2_services_check.sh` | DX O2 service health check script |
 | `dxo2_services_check.conf.example` | Config template - copy to `dxo2_services_check.conf` (git-ignored) to override defaults |
-| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod-name>/{describe.txt,workload.yaml,processes.txt,logs.txt}` per unhealthy pod (unless `--logs-tail 0`) |
+| `dxo2_services_check_reports/<timestamp>/` | Generated output: `summary.md`, `summary.txt`, `pods.csv`, `run.log`, `<pod-name>/{describe.txt,workload.yaml,processes.txt,logs.txt}` per unhealthy pod (unless `--logs-tail 0`), `helm/<release>/{metadata.txt,values.yaml}` per Helm release (unless `--no-helm-values`) |
 | `dxo2_services_check_anon_maps/` | `--anonymize` real-identity lookup tables (git-ignored, kept outside the report directory on purpose) |
 | `QUICKSTART.md` | Minimal steps to run both tools |
 | `CHANGELOG.md` | Dated history of changes |

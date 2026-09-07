@@ -763,3 +763,78 @@ while leaving `ClusterIP` alone as designed.
 Communication map's Ingress/Service tables, ready-endpoint flagging, and
 `--anonymize` behavior) against their own test system before this was
 merged from `dev` into `master`.
+
+2026-07-30 - Added Helm chart/configuration collection and an estimated
+deployment-size (Small/Medium/Large) report to `dxo2_services_check.sh`.
+- Before writing any code, researched Broadcom's own DX O2 docs (26.1
+  "Configure the DX Operational Observability Installation" and the
+  24.2 "Sizing the Deployment" guide, since the 26.1 URL 404'd) to check
+  whether sizing is actually a settable Helm value or installer
+  parameter anywhere - it is **not**; Small/Medium/Large are only a
+  planning/reference framework (workload/CPU/memory/replica targets),
+  never a value readable from a running cluster or Helm release. This
+  ruled out the originally-assumed approach (read a "size" values key)
+  before it was ever built.
+- New `collect_helm_info()`: for every Helm release in the target
+  namespace (via the optional `helm` CLI - skipped with a clear message,
+  not a failure, if not installed), collects release metadata (`helm
+  get metadata`: chart/version/appVersion/revision/status) and the
+  user-supplied override values (`helm get values`, deliberately
+  *without* `-a`/`--all`) into `<report-dir>/helm/<release>/
+  {metadata.txt,values.yaml}`.
+- **Security-critical**: `values.yaml` is passed through
+  `redact_helm_values()` BEFORE ever touching disk - any line whose key
+  matches a password/secret/token/credential/API-key/cert pattern
+  (case-insensitive) has its value replaced with `<REDACTED>`. This is
+  explicitly best-effort, not a certified secret scanner - the written
+  file carries its own comment header saying so, and both `--help` and
+  the docs say the same. Gated by `COLLECT_HELM_INFO`/`--no-helm-values`
+  (default on).
+- New `collect_deployment_size()`: sums pod CPU/memory *requests* across
+  the whole namespace and buckets the total against
+  `SIZE_SMALL/MEDIUM/LARGE_CPU/MEM_GB` (new config vars, seeded from the
+  sizing guide) to *estimate* Small/Medium/Large - always labelled as an
+  estimate, never presented as authoritative, since Broadcom's own docs
+  don't expose a ground truth to check against. CPU is the primary
+  signal since Medium and Large share the same recommended memory in
+  Broadcom's guide. The report suggests (never auto-writes) the
+  matching `BASELINE_RECOMMENDED_CPU`/`BASELINE_RECOMMENDED_MEM_GB`
+  values to copy into `dxo2_infra_eval.conf`, keeping both tools
+  independent and read-only rather than one writing the other's config.
+- Helm release/chart names feed into the same `--anonymize` machinery
+  as everything else, reusing an existing component's anon id when the
+  release name matches (the common case).
+- Found and fixed a real, pre-existing bug in `to_mib()` (present in
+  both scripts, since `dxo2_services_check.sh`'s copy was duplicated
+  from `dxo2_infra_eval.sh`'s): the `Ki`/`Mi`/`Gi`/`Ti` branches used
+  bash arithmetic (`$(( ))`), which cannot handle a decimal operand -
+  but `"1.5Gi"`-style decimal quantities are valid Kubernetes syntax,
+  and a pod legitimately requesting e.g. `6.8Gi` of memory would crash
+  the whole collection with a bash syntax error. The `K`/`M`/`G`/`T`
+  (decimal-SI) branches right next to it already used `awk` for exactly
+  this reason - the giveaway that the `Ki`/`Mi`/`Gi`/`Ti` branches
+  should have too. Fixed in both scripts.
+- Updated the script's header comment, `--help`, `README.md` (new "Helm
+  chart(s) + configuration" and "Deployment sizing" subsections),
+  `QUICKSTART.md`, `dxo2_services_check.conf.example`,
+  `dxo2_infra_eval.conf.example` (cross-referencing the new sizing
+  estimate), and `CLAUDE.md`.
+
+Asked the user upfront (before writing any code) how much Helm
+"configuration" to collect, given the real risk of a values dump
+leaking a production secret, and how to determine deployment size given
+Broadcom's docs don't expose it as a setting - both confirmed here
+reflect the user's explicit choices (values-with-redaction over
+metadata-only; resource-request-based estimation over another signal).
+
+Verified with a mocked `kubectl`/`helm` covering: two Helm releases with
+metadata and values (one with a `password`/`apiKey` correctly redacted
+to `<REDACTED>` while an adjacent non-sensitive `username`/`host` stayed
+untouched - the security-critical path); the `helm` CLI missing
+entirely (clean degradation, one warning, "None found" in the report,
+not a failure); each of the three size tiers plus "below Small"
+(discovered and fixed the `to_mib()` decimal bug via this exact test,
+using a `6.8Gi` memory request); `--no-helm-values`; and `--anonymize`
+correctly redacting the Helm release/chart names (with the release
+reusing its matching component's anon id) in both the report and the
+written `metadata.txt`/`values.yaml` files.

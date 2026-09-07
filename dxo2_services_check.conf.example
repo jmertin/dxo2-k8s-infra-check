@@ -41,6 +41,36 @@ LOGS_TAIL=1000
 # entirely, with no exec attempted and no pods/exec permission needed.
 COLLECT_PROCESS_LIST=1
 
+# Collects the currently deployed Helm chart(s) + configuration for this
+# namespace: release metadata (chart/version/appVersion/revision/status)
+# and the user-supplied override values, into <output-dir>/<timestamp>/
+# helm/<release>/{metadata.txt,values.yaml}. Values are pattern-redacted
+# (any key that looks like a password/secret/token/credential/API key)
+# BEFORE being written - best-effort, not a guarantee; review before
+# sharing outside your team regardless. Needs the "helm" CLI on this
+# host (optional - skipped with a clear message, not a failure, if
+# missing). Set to 0 (or pass --no-helm-values) to skip this entirely.
+COLLECT_HELM_INFO=1
+
+# Deployment sizing (Small/Medium/Large) is NOT exposed anywhere as a
+# Helm value or installer parameter in Broadcom's own documentation - it
+# is only a planning/reference framework. This tool ESTIMATES it by
+# summing CPU/memory pod resource *requests* across the namespace and
+# comparing against these thresholds (seeded from the DX O2 sizing guide
+# - verify against the guide for your exact installed version, since
+# Broadcom's published numbers have shifted between releases):
+# https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1.html
+# Medium and Large share the same recommended memory in Broadcom's own
+# guide, so CPU is the primary signal; memory only distinguishes Small
+# from Medium/Large. Always run - no flag to disable, it's arithmetic
+# over data already collected, nothing new to fetch.
+SIZE_SMALL_CPU=51
+SIZE_SMALL_MEM_GB=291
+SIZE_MEDIUM_CPU=64
+SIZE_MEDIUM_MEM_GB=512
+SIZE_LARGE_CPU=128
+SIZE_LARGE_MEM_GB=512
+
 # Maximum number of recent namespace Warning events to display.
 EVENTS_LIMIT=20
 
@@ -49,11 +79,13 @@ EVENTS_LIMIT=20
 # worth a look.
 RESTART_WARN_COUNT=5
 
-# Anonymization: replace every real component/workload/PVC name with a
-# plain "${ANON_PREFIX}N" label in the console output, run.log,
-# summary.txt/summary.md, pods.csv, and any per-pod log fetched via
-# --logs-tail - for runs whose output goes to a customer/support ticket
-# that shouldn't show real service/product naming. Off by default. A
+# Anonymization: replace every real component/workload/PVC/Ingress/
+# Service/Helm-release name and FQDN/VIP address with a plain
+# "${ANON_PREFIX}N" label in the console output, run.log,
+# summary.txt/summary.md, pods.csv, and any per-pod diagnostics fetched
+# via --logs-tail - for runs whose output goes to a customer/support
+# ticket that shouldn't show real service/product naming or network
+# topology. Off by default. A
 # lookup table re-identifying every label is written to ANON_MAP_DIR
 # (deliberately OUTSIDE dxo2_services_check_reports/) so the report
 # itself never carries the means to undo the anonymization.

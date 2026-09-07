@@ -41,6 +41,21 @@
 #                   VIP, ports, selector, ready-vs-total Endpoints) - pure
 #                   `kubectl get` against standard resources, no new RBAC
 #                   beyond what this script already needs.
+#                 - Also collects the deployed Helm chart(s) + configuration
+#                   for this namespace (release metadata + user-supplied
+#                   override values, via the optional `helm` CLI - skipped
+#                   with a clear message if not installed). Values are
+#                   pattern-redacted (any key that looks like a password/
+#                   secret/token/credential) BEFORE being written to disk -
+#                   best-effort, not a guarantee. Disable with
+#                   --no-helm-values.
+#                 - Also ESTIMATES the deployment size (Small/Medium/Large)
+#                   from aggregate pod CPU/memory requests across the
+#                   namespace - Broadcom's own docs don't expose sizing as
+#                   a settable value anywhere, so this is inferred, not
+#                   authoritative (see SIZE_SMALL/MEDIUM/LARGE_CPU/MEM_GB
+#                   in the config file). Always run - it's arithmetic over
+#                   data already collected above, nothing new to fetch.
 #                 - --anonymize replaces every real component/workload/PVC/
 #                   Ingress/Service/FQDN/VIP name or address with a
 #                   "componentN" label throughout the report (console,
@@ -72,7 +87,9 @@
 #               `kubectl describe pod` before acting.
 #
 # Requires:     bash 4.3+ (namerefs), kubectl (configured against the
-#               target cluster). Nothing else - no ssh, no jq.
+#               target cluster). No ssh, no jq. Optional: the `helm` CLI,
+#               for Helm chart/values collection - skipped with a clear
+#               message (not a failure) if not installed.
 #
 # References:
 #   - DX O2 Cluster Management > Services: https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1/installation-and-upgrade/Administrating/cluster-management/services.html
@@ -108,6 +125,38 @@ RESTART_WARN_COUNT=5
 # --no-exec-processes) to keep this script's process to just get/describe/
 # logs and skip process listing entirely.
 COLLECT_PROCESS_LIST=1
+
+# Collects the currently deployed Helm chart(s) + configuration for this
+# namespace: release metadata (chart name/version/app-version/revision/
+# status - "helm list"/"helm get metadata") and the user-supplied override
+# values ("helm get values", NOT "-a/--all" - only the override layer, not
+# the full computed defaults). Values are passed through a pattern-based
+# redaction pass BEFORE being written to disk (see redact_helm_values())
+# - any line whose key looks like a password/secret/token/credential is
+# replaced with <REDACTED>. This is best-effort, not a guarantee: a secret
+# stored under an unusual key name could slip through - review before
+# sharing a report outside your team regardless. Needs the `helm` CLI on
+# this host (optional - degrades gracefully, with a clear message, if
+# missing). Set to 0 (or pass --no-helm-values) to skip this entirely.
+COLLECT_HELM_INFO=1
+
+# Deployment sizing (Small/Medium/Large) is NOT exposed anywhere as a
+# Helm value or installer parameter in Broadcom's own documentation - it
+# is only a planning/reference framework. This tool therefore ESTIMATES
+# it by summing CPU/memory pod resource *requests* across the whole
+# namespace and comparing against these thresholds (seeded from the
+# DX O2 sizing guide - verify against the guide for your exact installed
+# version, since Broadcom's published numbers have shifted between
+# releases): https://techdocs.broadcom.com/us/en/ca-enterprise-software/it-operations-management/dx-operational-observability-onprem/26-1.html
+# Medium and Large share the same recommended memory in Broadcom's own
+# guide, so CPU is the primary signal; memory only distinguishes Small
+# from Medium/Large.
+SIZE_SMALL_CPU=51
+SIZE_SMALL_MEM_GB=291
+SIZE_MEDIUM_CPU=64
+SIZE_MEDIUM_MEM_GB=512
+SIZE_LARGE_CPU=128
+SIZE_LARGE_MEM_GB=512
 
 # Anonymization: replaces real component/workload/PVC/Ingress/Service
 # names and FQDN/VIP addresses with a plain "${ANON_PREFIX}N" label
@@ -299,6 +348,23 @@ Options:
       --no-exec-processes    Skip process-list collection entirely (no
                             exec attempted, no pods/exec permission needed)
 
+  Also collects the currently deployed Helm chart(s) + configuration for
+  this namespace (release metadata + user-supplied override values, via
+  the 'helm' CLI - optional, skipped with a clear message if not
+  installed) into <output-dir>/<timestamp>/helm/<release>/{metadata.txt,
+  values.yaml}. Values are pattern-redacted (any key that looks like a
+  password/secret/token/credential) BEFORE being written - best-effort,
+  not a guarantee; review before sharing outside your team regardless:
+      --no-helm-values       Skip Helm chart/values collection entirely
+
+  Estimates the deployment size (Small/Medium/Large) from aggregate pod
+  CPU/memory *requests* across the namespace, compared against
+  SIZE_SMALL/MEDIUM/LARGE_CPU/MEM_GB in the config file - Broadcom's own
+  docs don't expose sizing as a settable value anywhere, so this is a
+  best-effort estimate, not an authoritative answer, and is always run
+  (no flag to disable - it's just arithmetic over data already collected
+  above).
+
   --anonymize replaces every real component/workload/PVC/Ingress/Service
   name and FQDN/VIP address with a plain "${ANON_PREFIX}N" label
   everywhere in the report/log output - for runs whose output will be
@@ -377,6 +443,7 @@ while [[ $# -gt 0 ]]; do
     -o|--output-dir) OUTPUT_BASE_DIR="${2:-}"; shift 2 ;;
     -l|--logs-tail) LOGS_TAIL="${2:-1000}"; shift 2 ;;
     --no-exec-processes) COLLECT_PROCESS_LIST=0; shift ;;
+    --no-helm-values) COLLECT_HELM_INFO=0; shift ;;
     --anonymize) ANONYMIZE_NAMES=1; shift ;;
     --anon-prefix) ANON_PREFIX="${2:-}"; shift 2 ;;
     --anon-map-dir) ANON_MAP_DIR="${2:-}"; shift 2 ;;
@@ -762,6 +829,135 @@ collect_services() {
   log_ok "Collected ${n} Service resource(s)."
 }
 
+# ---------------------------------------------------------------------------
+# Deployment sizing (Small/Medium/Large) - see the SIZE_* config comments
+# above for why this is an ESTIMATE (Broadcom's docs don't expose sizing
+# as a settable value anywhere) rather than an authoritative read.
+# to_millicores()/to_mib() are the same conversions dxo2_infra_eval.sh
+# uses, duplicated here on purpose (same reason as the logging helpers
+# above - this script stays a single self-contained file).
+# ---------------------------------------------------------------------------
+to_millicores() {
+  local v="$1"
+  [[ -z "$v" ]] && { printf '0'; return; }
+  if [[ "$v" == *m ]]; then
+    printf '%s' "${v%m}"
+  else
+    awk -v x="$v" 'BEGIN{printf "%d", x*1000}'
+  fi
+}
+
+to_mib() {
+  local v="$1"
+  [[ -z "$v" ]] && { printf '0'; return; }
+  # All branches go through awk, not bash arithmetic - "1.5Gi" is valid
+  # Kubernetes quantity syntax, and $(( )) can't handle a decimal operand
+  # (this was a latent bug in the Ki/Mi/Gi/Ti branches specifically,
+  # since those used to be bash arithmetic while K/M/G/T already used awk).
+  case "$v" in
+    *Ki) awk -v x="${v%Ki}" 'BEGIN{printf "%d", x/1024}' ;;
+    *Mi) awk -v x="${v%Mi}" 'BEGIN{printf "%d", x}' ;;
+    *Gi) awk -v x="${v%Gi}" 'BEGIN{printf "%d", x*1024}' ;;
+    *Ti) awk -v x="${v%Ti}" 'BEGIN{printf "%d", x*1024*1024}' ;;
+    *K)  awk -v x="${v%K}" 'BEGIN{printf "%d", x*1000/1048576}' ;;
+    *M)  awk -v x="${v%M}" 'BEGIN{printf "%d", x*1000000/1048576}' ;;
+    *G)  awk -v x="${v%G}" 'BEGIN{printf "%d", x*1000000000/1048576}' ;;
+    *T)  awk -v x="${v%T}" 'BEGIN{printf "%d", x*1000000000000/1048576}' ;;
+    *[0-9]) awk -v x="$v" 'BEGIN{printf "%d", x/1048576}' ;;
+    *) printf '0' ;;
+  esac
+}
+
+TOTAL_REQ_CPU_M=0
+TOTAL_REQ_MEM_MI=0
+DETECTED_SIZE=""
+collect_deployment_size() {
+  log_info "Estimating deployment size from aggregate pod CPU/memory requests..."
+  local cpu mem
+  while IFS=',' read -r cpu mem; do
+    [[ -z "$cpu" && -z "$mem" ]] && continue
+    TOTAL_REQ_CPU_M=$(( TOTAL_REQ_CPU_M + $(to_millicores "$cpu") ))
+    TOTAL_REQ_MEM_MI=$(( TOTAL_REQ_MEM_MI + $(to_mib "$mem") ))
+  done < <(kube get pods -n "$NAMESPACE" -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.resources.requests.cpu}{","}{.resources.requests.memory}{"\n"}{end}{end}' 2>/dev/null)
+
+  local total_cpu_cores total_mem_gb
+  total_cpu_cores="$(awk -v m="$TOTAL_REQ_CPU_M" 'BEGIN{printf "%.1f", m/1000}')"
+  total_mem_gb="$(awk -v m="$TOTAL_REQ_MEM_MI" 'BEGIN{printf "%.1f", m/1024}')"
+
+  # CPU is the primary signal on purpose: Broadcom's own sizing guide has
+  # Medium and Large sharing the same recommended memory, so memory alone
+  # can't tell those two apart - only distinguishes Small from Medium+.
+  if awk -v c="$total_cpu_cores" -v t="$SIZE_LARGE_CPU" 'BEGIN{exit !(c>=t)}'; then
+    DETECTED_SIZE="Large"
+  elif awk -v c="$total_cpu_cores" -v t="$SIZE_MEDIUM_CPU" 'BEGIN{exit !(c>=t)}'; then
+    DETECTED_SIZE="Medium"
+  elif awk -v c="$total_cpu_cores" -v t="$SIZE_SMALL_CPU" 'BEGIN{exit !(c>=t)}'; then
+    DETECTED_SIZE="Small"
+  else
+    DETECTED_SIZE="below Small"
+  fi
+  log_ok "Estimated deployment size: ${DETECTED_SIZE} (${total_cpu_cores} CPU cores / ${total_mem_gb} GiB requested)."
+}
+
+# redact_helm_values <text> - strips the VALUE (never the key or YAML
+# structure) of any line whose key looks like a credential, before a
+# Helm values dump is ever written to disk. Best-effort, pattern-based:
+# a secret under an unusual key name could still slip through - this is
+# a safety net, not a guarantee, and the report says so explicitly.
+redact_helm_values() {
+  local text="$1"
+  printf '%s\n' "$text" | sed -E 's/^([[:space:]]*[A-Za-z0-9_.-]*(password|passwd|pwd|secret|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|cert)[A-Za-z0-9_.-]*[[:space:]]*:)[[:space:]]*(.*)$/\1 <REDACTED>/I'
+}
+
+HELM_TABLE=""
+collect_helm_info() {
+  [[ "$COLLECT_HELM_INFO" -eq 1 ]] || return
+  if ! command -v helm >/dev/null 2>&1; then
+    log_warn "'helm' was not found on this host - skipping Helm chart/values collection. Install the Helm CLI matching your cluster's Helm version if this is wanted (see https://helm.sh/docs/intro/install/), or pass --no-helm-values to silence this."
+    return
+  fi
+  log_info "Collecting deployed Helm chart(s) + configuration in namespace '${NAMESPACE}' (values redacted before writing)..."
+  local releases rel meta chart version appver revision status values rows="" helm_dir
+  releases="$(helm list -n "$NAMESPACE" --short 2>/dev/null)"
+  if [[ -z "$releases" ]]; then
+    log_ok "No Helm releases found in namespace '${NAMESPACE}'."
+    return
+  fi
+  local -a rel_arr
+  mapfile -t rel_arr <<<"$releases"
+  for rel in "${rel_arr[@]}"; do
+    [[ -z "$rel" ]] && continue
+    anon_get_or_create "$rel" "helm-release"
+    meta="$(helm get metadata "$rel" -n "$NAMESPACE" 2>/dev/null)"
+    chart="$(printf '%s\n' "$meta" | grep '^chart:' | awk '{print $2}')"
+    version="$(printf '%s\n' "$meta" | grep '^version:' | awk '{print $2}')"
+    appver="$(printf '%s\n' "$meta" | grep '^appVersion:' | awk '{print $2}')"
+    revision="$(printf '%s\n' "$meta" | grep '^revision:' | awk '{print $2}')"
+    status="$(printf '%s\n' "$meta" | grep '^status:' | awk '{print $2}')"
+    [[ -n "$chart" ]] && anon_get_or_create "$chart" "helm-chart"
+
+    helm_dir="${REPORT_DIR}/helm/$(redact "$rel")"
+    mkdir -p "$helm_dir"
+    printf '%s\n' "$(redact "${meta:-(helm get metadata failed for release \"$rel\")}")" >"${helm_dir}/metadata.txt"
+
+    # "helm get values" WITHOUT -a/--all on purpose - only the
+    # user-supplied override layer, not the full computed defaults
+    # (which would be far larger and mostly chart-boilerplate, not
+    # "configuration" in any meaningful sense).
+    values="$(helm get values "$rel" -n "$NAMESPACE" 2>/dev/null || printf '(helm get values failed for release "%s")\n' "$rel")"
+    values="$(redact_helm_values "$values")"
+    local values_content
+    values_content="$(printf '# Redacted (best-effort, pattern-based) - any key that looks like a\n# password/secret/token/credential had its value replaced below.\n# This is a safety net, not a guarantee: review before sharing this\n# file outside your team regardless.\n#\n%s' "$values")"
+    printf '%s\n' "$(redact "$values_content")" >"${helm_dir}/values.yaml"
+
+    rows+="${rel},${chart:-NA},${version:-NA},${appver:-NA},${revision:-NA},${status:-NA}"$'\n'
+  done
+  HELM_TABLE="$rows"
+  local n
+  n="$(printf '%s' "$rows" | grep -c . || true)"
+  log_ok "Collected ${n} Helm release(s)."
+}
+
 EVENTS_TEXT=""
 collect_events() {
   log_info "Collecting recent Warning events..."
@@ -971,6 +1167,8 @@ main() {
   collect_pvcs
   collect_ingresses
   collect_services
+  collect_deployment_size
+  collect_helm_info
   collect_events
   write_anon_map_file
   fetch_unhealthy_pod_diagnostics
@@ -1117,6 +1315,56 @@ main() {
       report "$(printf '    %s%-25s type=%-12s clusterIP=%-15s external=%-16s ports=%-20s selector=%-25s ready=%s/%s%s' "$scolour" "$sname" "$stype" "$sclusterip" "$sexternal" "$sports" "$sselector" "$sready" "$stotal" "$C_RST")"
       md "| ${sname} | ${stype} | ${sclusterip} | ${sexternal} | ${sports} | ${sselector} | ${sready}/${stotal} |"
     done <<<"$SERVICES_TABLE"
+  fi
+
+  report ""
+  report "--- Deployment sizing (estimated) -------------------------------------"
+  md ""
+  md "## Deployment sizing (estimated)"
+  md ""
+  local total_cpu_display total_mem_display
+  total_cpu_display="$(awk -v m="$TOTAL_REQ_CPU_M" 'BEGIN{printf "%.1f", m/1000}')"
+  total_mem_display="$(awk -v m="$TOTAL_REQ_MEM_MI" 'BEGIN{printf "%.1f", m/1024}')"
+  report "  Total pod resource requests in '${NAMESPACE}': ${total_cpu_display} CPU cores, ${total_mem_display} GiB memory."
+  report "  Estimated size: ${DETECTED_SIZE} (Broadcom does not expose sizing as a setting anywhere -"
+  report "  this is inferred from the above against SIZE_SMALL/MEDIUM/LARGE_CPU/MEM_GB in the config file)."
+  md "- **Total pod resource requests in \`${NAMESPACE}\`:** ${total_cpu_display} CPU cores, ${total_mem_display} GiB memory."
+  md "- **Estimated size:** ${DETECTED_SIZE} _(Broadcom does not expose sizing as a setting anywhere - this is inferred from the above; verify against the DX O2 sizing guide for your installed version)_."
+  if [[ "$DETECTED_SIZE" != "below Small" ]]; then
+    local rec_cpu rec_mem
+    case "$DETECTED_SIZE" in
+      Small)  rec_cpu="$SIZE_SMALL_CPU";  rec_mem="$SIZE_SMALL_MEM_GB" ;;
+      Medium) rec_cpu="$SIZE_MEDIUM_CPU"; rec_mem="$SIZE_MEDIUM_MEM_GB" ;;
+      Large)  rec_cpu="$SIZE_LARGE_CPU";  rec_mem="$SIZE_LARGE_MEM_GB" ;;
+    esac
+    report "  To match dxo2_infra_eval.sh's headroom comparison to this size, set in dxo2_infra_eval.conf:"
+    report "    BASELINE_RECOMMENDED_CPU=${rec_cpu}"
+    report "    BASELINE_RECOMMENDED_MEM_GB=${rec_mem}"
+    md "- To match \`dxo2_infra_eval.sh\`'s headroom comparison to this size, set in \`dxo2_infra_eval.conf\`: \`BASELINE_RECOMMENDED_CPU=${rec_cpu}\`, \`BASELINE_RECOMMENDED_MEM_GB=${rec_mem}\`."
+  fi
+
+  report ""
+  report "--- Helm chart(s) + configuration --------------------------------------"
+  md ""
+  md "## Helm chart(s) + configuration"
+  md ""
+  if [[ "$COLLECT_HELM_INFO" -ne 1 ]]; then
+    report "  Skipped (--no-helm-values)."
+    md "Skipped (\`--no-helm-values\`)."
+  elif [[ -z "$HELM_TABLE" ]]; then
+    report "  None found (no 'helm' CLI on this host, or no Helm releases in namespace '${NAMESPACE}')."
+    md "None found (no \`helm\` CLI on this host, or no Helm releases in namespace \`${NAMESPACE}\`)."
+  else
+    md "| Release | Chart | Version | App version | Revision | Status |"
+    md "| --- | --- | --- | --- | --- | --- |"
+    local hrel hchart hversion happver hrevision hstatus
+    while IFS=',' read -r hrel hchart hversion happver hrevision hstatus; do
+      [[ -z "$hrel" ]] && continue
+      report "$(printf '    %-25s chart=%-20s version=%-12s appVersion=%-10s rev=%-4s status=%s' "$hrel" "$hchart" "$hversion" "$happver" "$hrevision" "$hstatus")"
+      md "| ${hrel} | ${hchart} | ${hversion} | ${happver} | ${hrevision} | ${hstatus} |"
+    done <<<"$HELM_TABLE"
+    report "  (Redacted values.yaml + metadata.txt per release saved under ${REPORT_DIR}/helm/<release>/ - pattern-based redaction, review before sharing.)"
+    md "_Redacted \`values.yaml\` + \`metadata.txt\` per release saved under \`${REPORT_DIR}/helm/<release>/\` - pattern-based redaction, review before sharing._"
   fi
 
   report ""

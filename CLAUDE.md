@@ -200,6 +200,43 @@ get it) — parsing code must never assume a marker is present.
   as everything else; a Service's `ClusterIP` is deliberately left
   unredacted (internal-only address from the cluster's own Service CIDR,
   not real network topology).
+- **Helm chart + configuration** (`collect_helm_info()`): uses the
+  optional `helm` CLI (`helm list --short`/`helm get metadata`/`helm get
+  values`, all read-only) — skipped with a clear message, never a
+  failure, if `helm` isn't installed. `helm get values` is called
+  *without* `-a`/`--all` on purpose — only the user-supplied override
+  layer, not the full computed defaults. **Security-critical**: before
+  `values.yaml` is ever written, `redact_helm_values()` replaces the
+  value of any line whose key matches a password/secret/token/
+  credential/API-key/cert pattern (case-insensitive) with `<REDACTED>`
+  — this is best-effort pattern matching, not a certified secret
+  scanner, and the file itself says so in a comment header. Gated by
+  `COLLECT_HELM_INFO`/`--no-helm-values`; needs no RBAC beyond ordinary
+  `get` (helm's own commands are all reads, not a new verb).
+- **Deployment sizing** (`collect_deployment_size()`): Broadcom's own
+  docs do **not** expose Small/Medium/Large as a Helm value or
+  installer parameter anywhere (confirmed via the DX O2 26.1/24.2
+  "Sizing the Deployment" docs) — it is only a planning/reference
+  framework. This tool therefore *estimates* it from aggregate pod
+  CPU/memory requests across the namespace against
+  `SIZE_SMALL/MEDIUM/LARGE_CPU/MEM_GB`, always labelled as an estimate,
+  never presented as an authoritative read. CPU is the primary signal
+  since Medium and Large share the same recommended memory in
+  Broadcom's guide. Suggests (never auto-writes) the matching
+  `BASELINE_RECOMMENDED_CPU`/`BASELINE_RECOMMENDED_MEM_GB` values for
+  `dxo2_infra_eval.conf` — cross-script suggestions only, no file writes
+  outside this script's own report directory, keeping both tools
+  independent and read-only.
+- **`to_mib()` decimal-Ki/Mi/Gi/Ti bug** (fixed in both scripts): the
+  `Ki`/`Mi`/`Gi`/`Ti` branches used to use bash arithmetic (`$(( ))`),
+  which can't handle a decimal operand — but `"1.5Gi"` is valid
+  Kubernetes quantity syntax (pod resource *requests* especially can
+  legitimately use one, unlike node capacity/allocatable which is
+  always a whole-number `Ki`). All branches now go through `awk`
+  instead, matching the `K`/`M`/`G`/`T` (decimal-SI) branches, which
+  already had to use `awk` for the same reason and should have been the
+  giveaway. If porting `to_mib()`/`to_millicores()` anywhere new, don't
+  reintroduce bash arithmetic for a value that might carry a decimal.
 
 ## Testing Methodology
 

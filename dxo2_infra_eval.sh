@@ -780,13 +780,18 @@ to_millicores() {
 to_mib() {
   local v="$1"
   [[ -z "$v" ]] && { printf '0'; return; }
+  # All branches go through awk, not bash arithmetic - "1.5Gi" is valid
+  # Kubernetes quantity syntax (pod resource *requests* especially can
+  # legitimately use a decimal Ki/Mi/Gi/Ti value, unlike node capacity/
+  # allocatable which is always a whole-number Ki), and $(( )) can't
+  # handle a decimal operand - this used to crash here for exactly that
+  # input, even though the K/M/G/T branches right below already knew to
+  # use awk for the same reason.
   case "$v" in
-    *Ki) printf '%s' "$(( ${v%Ki} / 1024 ))" ;;
-    *Mi) printf '%s' "${v%Mi}" ;;
-    *Gi) printf '%s' "$(( ${v%Gi} * 1024 ))" ;;
-    *Ti) printf '%s' "$(( ${v%Ti} * 1024 * 1024 ))" ;;
-    # Node capacity/allocatable is always Ki-suffixed, but pod resource
-    # *requests* may legitimately use decimal-SI units or plain bytes.
+    *Ki) awk -v x="${v%Ki}" 'BEGIN{printf "%d", x/1024}' ;;
+    *Mi) awk -v x="${v%Mi}" 'BEGIN{printf "%d", x}' ;;
+    *Gi) awk -v x="${v%Gi}" 'BEGIN{printf "%d", x*1024}' ;;
+    *Ti) awk -v x="${v%Ti}" 'BEGIN{printf "%d", x*1024*1024}' ;;
     *K)  awk -v x="${v%K}" 'BEGIN{printf "%d", x*1000/1048576}' ;;
     *M)  awk -v x="${v%M}" 'BEGIN{printf "%d", x*1000000/1048576}' ;;
     *G)  awk -v x="${v%G}" 'BEGIN{printf "%d", x*1000000000/1048576}' ;;
